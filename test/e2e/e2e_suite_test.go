@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,19 @@ func waitForRunningDriverPods(ctx context.Context, client kubernetes.Interface) 
 		"timed out waiting for dra-driver-cpu pods to reach Running phase")
 
 	return pods
+}
+
+func getDriverPodEndpoint(ctx context.Context, client kubernetes.Interface, pod *v1.Pod, path string) (string, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	body, err := client.CoreV1().Pods(pod.Namespace).
+		ProxyGet("http", pod.Name, strconv.Itoa(driverHTTPPort), path, nil).
+		DoRaw(requestCtx)
+	if err != nil {
+		return "", fmt.Errorf("GET %s via pod proxy for %s/%s: %w", path, pod.Namespace, pod.Name, err)
+	}
+	return string(body), nil
 }
 
 func EventuallyFailedToCreate(ctx context.Context, fxt *fixture.Fixture, pod *v1.Pod) {

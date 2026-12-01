@@ -83,6 +83,9 @@ func TestRenderedDaemonSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if ds.Spec.Template.Spec.HostNetwork {
+		t.Fatal("driver pods must use pod networking; remove hostNetwork from the chart")
+	}
 	if err := checkRoot(ds, *expectedRoot, *expectFlag); err != nil {
 		t.Fatal(err)
 	}
