@@ -19,29 +19,47 @@ package store
 import (
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"slices"
 	"sync"
 
 	"github.com/go-logr/logr"
+	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/checkpoint"
 	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/cpuinfo"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/cpuset"
 )
 
 var (
-	ErrClaimAlreadyBound = errors.New("claim is already bound to another container")
+	ErrClaimAlreadyBound = errors.New("claim is already bound")
 	ErrClaimCPUMismatch  = errors.New("claim cpuset does not match the prepared allocation")
 	ErrUnknownClaim      = errors.New("claim is not prepared by this driver")
 	ErrEmptyClaimList    = errors.New("claim list is empty")
 )
 
+// wholeClaimRequestKey is the request key representing an entire claim
+// (used for v0.3.x upgrades where DRA_CPUSET_<uid> has no request suffix).
+const wholeClaimRequestKey = ""
+
+// ClaimAlreadyBoundError reports that a claim or request is already bound.
 type ClaimAlreadyBoundError struct {
-	ClaimUID types.UID
-	Owner    OwnerIdent
+	ClaimUID      types.UID
+	PodUID        types.UID
+	ContainerName string
+	Request       string
 }
 
 func (err ClaimAlreadyBoundError) Error() string {
-	return fmt.Sprintf("claimUID %q is already bound to pod %q container %q", err.ClaimUID, err.Owner.PodUID, err.Owner.ContainerName)
+	if err.ContainerName == "" {
+		return fmt.Sprintf("claimUID %q is already bound to pod %q", err.ClaimUID, err.PodUID)
+	}
+	if err.Request == wholeClaimRequestKey {
+		return fmt.Sprintf("claimUID %q is already bound to pod %q container %q", err.ClaimUID, err.PodUID, err.ContainerName)
+	}
+	return fmt.Sprintf("claimUID %q is already bound to pod %q container %q on request %q", err.ClaimUID, err.PodUID, err.ContainerName, err.Request)
 }
 
 func (err ClaimAlreadyBoundError) Unwrap() error {
@@ -74,117 +92,258 @@ func (err UnknownClaimError) Unwrap() error {
 	return ErrUnknownClaim
 }
 
-type OwnerIdent struct {
-	PodUID        types.UID
-	ContainerName string
+// ClaimRequest identifies a single request within a ResourceClaim.
+// An empty Request targets all requests of the claim, used when upgrading from
+// v0.3.x where running containers carry DRA_CPUSET_<uid> env var and not DRA_CPUSET_<uid>_<req>.
+// TODO: consider enforcing canonical ClaimRequest construction via a constructor.
+type ClaimRequest struct {
+	ClaimUID types.UID
+	Request  string
 }
 
-func (oi OwnerIdent) Assigned() bool {
-	return oi.PodUID != types.UID("") && oi.ContainerName != ""
+// IsWholeClaim reports whether cr targets the entire claim rather than a named request.
+func (cr ClaimRequest) IsWholeClaim() bool {
+	return cr.Request == wholeClaimRequestKey
 }
 
-func (oi OwnerIdent) Equal(ident OwnerIdent) bool {
-	return oi.PodUID == ident.PodUID && oi.ContainerName == ident.ContainerName
+type ClaimIdentifier struct {
+	UID   types.UID
+	Claim types.NamespacedName
 }
 
+func ClaimIdentifierFrom(claim *resourceapi.ResourceClaim) ClaimIdentifier {
+	return ClaimIdentifier{
+		UID: claim.UID,
+		Claim: types.NamespacedName{
+			Namespace: claim.Namespace,
+			Name:      claim.Name,
+		},
+	}
+}
+
+func (ci ClaimIdentifier) Valid() bool {
+	return ci.UID != ""
+}
+
+func (ci ClaimIdentifier) String() string {
+	return fmt.Sprintf("<UID=%q %q>", ci.UID, ci.Claim.String())
+}
+
+// requestAllocation holds the CPUs allocated to one request in a claim and the
+// container names within the claim's owning pod bound to that request.
 type requestAllocation struct {
-	cpus   cpuset.CPUSet
-	owners []OwnerIdent
+	cpus       cpuset.CPUSet
+	containers sets.Set[string]
 }
 
-// claimAllocation keeps CPUs and owners per request, so a container can later
-// bind only the requests it uses. An empty request name ("") represents the
-// entire claim when per-request names are not available, for example when
-// restoring from an env var in NRI.
-// TODO: bind and validate CPUs per request once CDI is split per request.
-// See: https://github.com/kubernetes-sigs/dra-driver-cpu/issues/389
+func (ra requestAllocation) clone() requestAllocation {
+	var containers sets.Set[string]
+	if ra.containers.Len() > 0 {
+		containers = ra.containers.Clone()
+	}
+	return requestAllocation{
+		cpus:       ra.cpus.Clone(),
+		containers: containers,
+	}
+}
+
+// claimAllocation holds a prepared ResourceClaim's CPUs, owning pod, and
+// per-request allocations (keyed by request name, or "" for v0.3.x upgrades).
 type claimAllocation struct {
+	claim    types.NamespacedName
+	ownerPod types.UID
 	cpus     cpuset.CPUSet // union of all requests
 	requests map[string]requestAllocation
 }
 
-func newClaimAllocation(claimUID types.UID, requests map[string]cpuset.CPUSet) (claimAllocation, error) {
+func newClaimAllocation(claim ClaimIdentifier, requests map[string]cpuset.CPUSet) (claimAllocation, error) {
+	if claim.UID == "" {
+		return claimAllocation{}, errors.New("missing claim UID")
+	}
 	if len(requests) == 0 {
-		return claimAllocation{}, fmt.Errorf("claim %q has no CPUs", claimUID)
+		return claimAllocation{}, fmt.Errorf("claim %q has no CPUs", claim)
 	}
-	allocation := claimAllocation{
-		cpus:     cpuset.New(),
-		requests: make(map[string]requestAllocation, len(requests)),
+	allocation := claimAllocation{claim: claim.Claim}
+	requestsSeq := func(yield func(string, requestAllocation) bool) {
+		for name, cpus := range requests {
+			if !yield(name, requestAllocation{cpus: cpus}) {
+				return
+			}
+		}
 	}
-	for name, cpus := range requests {
-		if cpus.IsEmpty() {
-			return claimAllocation{}, fmt.Errorf("claim %q request %q has no CPUs", claimUID, name)
-		}
-		if !allocation.cpus.Intersection(cpus).IsEmpty() {
-			return claimAllocation{}, fmt.Errorf("claim %q request %q has CPUs %q that overlap another request", claimUID, name, cpus.String())
-		}
-		allocation.cpus = allocation.cpus.Union(cpus)
-		allocation.requests[name] = requestAllocation{cpus: cpus}
+	if err := fillClaimAllocationFromRequests(&allocation, requestsSeq, len(requests)); err != nil {
+		return claimAllocation{}, fmt.Errorf("claim %q: %w", claim, err)
 	}
 	return allocation, nil
 }
 
-// Acquire returns a copy owned by owner, and whether owner is new. The CDI env
-// has one cpuset per claim, so a container binds every request of the claim.
-func (ca claimAllocation) Acquire(owner OwnerIdent) (claimAllocation, bool) {
-	allocation := ca.Clone()
-	acquired := false
-	for name, req := range allocation.requests {
-		if slices.Contains(req.owners, owner) {
-			continue
+func fillClaimAllocationFromRequests(ca *claimAllocation, requests iter.Seq2[string, requestAllocation], requestCount int) error {
+	ca.cpus = cpuset.New()
+	ca.requests = make(map[string]requestAllocation, requestCount)
+	for name, req := range requests {
+		if req.cpus.IsEmpty() {
+			return fmt.Errorf("request %q has no CPUs", name)
 		}
-		req.owners = append(req.owners, owner)
-		allocation.requests[name] = req
-		acquired = true
+		if !ca.cpus.Intersection(req.cpus).IsEmpty() {
+			return fmt.Errorf("request %q has CPUs %q that overlap another request", name, req.cpus.String())
+		}
+		ca.cpus = ca.cpus.Union(req.cpus)
+		ca.requests[name] = req
 	}
-	return allocation, acquired
+	if len(ca.requests) == 0 {
+		return errors.New("allocation has no requests")
+	}
+	if _, hasLegacy := ca.requests[wholeClaimRequestKey]; hasLegacy && len(ca.requests) > 1 {
+		return errors.New("cannot mix whole-claim and named requests")
+	}
+	return nil
 }
 
-// Release returns a copy without owners, retaining its CPUs.
-func (ca claimAllocation) Release() claimAllocation {
-	allocation := ca.Clone()
-	for name, req := range allocation.requests {
-		// intentional empty owner
-		req.owners = nil
-		allocation.requests[name] = req
+// resolveRequests returns the sorted request names and CPUs matched by claimReq.
+func (ca claimAllocation) resolveRequests(claimReq ClaimRequest) ([]string, cpuset.CPUSet, bool) {
+	if claimReq.IsWholeClaim() {
+		return slices.Sorted(maps.Keys(ca.requests)), ca.cpus, len(ca.requests) > 0
 	}
-	return allocation
+	req, ok := ca.requests[claimReq.Request]
+	if !ok {
+		return nil, cpuset.New(), false
+	}
+	return []string{claimReq.Request}, req.cpus, true
 }
 
-// AllClaimOwners returns the containers bound to any request of the claim.
-func (ca claimAllocation) AllClaimOwners() []OwnerIdent {
-	var owners []OwnerIdent
-	for _, req := range ca.requests {
-		for _, owner := range req.owners {
-			if !slices.Contains(owners, owner) {
-				owners = append(owners, owner)
+// bind validates expectedCPUs and ownership for claimReq, then attaches
+// containerName in podUID. Mutates ca in place and returns the mutated request names.
+func (ca *claimAllocation) bind(claimReq ClaimRequest, podUID types.UID, containerName string, expectedCPUs cpuset.CPUSet, intraPodSharingAllowed bool) ([]string, error) {
+	names, targetCPUs, ok := ca.resolveRequests(claimReq)
+	if !ok {
+		return nil, UnknownClaimError{ClaimUID: claimReq.ClaimUID}
+	}
+	if !targetCPUs.Equals(expectedCPUs) {
+		return nil, ClaimCPUMismatchError{
+			ClaimUID: claimReq.ClaimUID,
+			Expected: targetCPUs,
+			Got:      expectedCPUs,
+		}
+	}
+	// A claim is owned by at most one pod; cross-pod sharing is not allowed
+	// even across different requests of the same claim.
+	if ca.ownerPod != "" && ca.ownerPod != podUID {
+		return nil, ClaimAlreadyBoundError{ClaimUID: claimReq.ClaimUID, PodUID: ca.ownerPod}
+	}
+	if !intraPodSharingAllowed {
+		for _, name := range names {
+			if ca.requests[name].containers.Has(containerName) {
+				// Allow already bound containers that are sharing to keep running and restarting if
+				// publishNodeAllocatableResourceMapping is flipped from true to false.
+				// Reason - when the pod was created, the scheduler and kubelet accounted for it and cgroup
+				// enforcement is correct, so we can continue respecting it rather than rejecting it in the driver.
+				continue
+			}
+			if holders := sets.List(ca.requests[name].containers); len(holders) > 0 {
+				return nil, ClaimAlreadyBoundError{
+					ClaimUID:      claimReq.ClaimUID,
+					PodUID:        ca.ownerPod,
+					ContainerName: holders[0],
+					Request:       name,
+				}
 			}
 		}
 	}
-	return owners
+
+	var changed []string
+	for _, name := range names {
+		req := ca.requests[name]
+		if req.containers.Has(containerName) {
+			continue
+		}
+		if req.containers == nil {
+			req.containers = sets.New[string]()
+		}
+		req.containers.Insert(containerName)
+		ca.requests[name] = req
+		changed = append(changed, name)
+	}
+	if len(changed) > 0 {
+		ca.ownerPod = podUID
+	}
+	return changed, nil
 }
 
-func (ca claimAllocation) Clone() claimAllocation {
-	requests := make(map[string]requestAllocation, len(ca.requests))
-	for name, req := range ca.requests {
-		requests[name] = requestAllocation{
-			cpus:   req.cpus.Clone(),
-			owners: slices.Clone(req.owners),
+// unbind removes containerName from claimReq, clearing ownerPod if no bound
+// containers remain. Mutates ca in place.
+func (ca *claimAllocation) unbind(claimReq ClaimRequest, podUID types.UID, containerName string) bool {
+	if ca.ownerPod != podUID {
+		return false
+	}
+	names, _, ok := ca.resolveRequests(claimReq)
+	if !ok {
+		return false
+	}
+	removed := false
+	for _, name := range names {
+		req := ca.requests[name]
+		if !req.containers.Has(containerName) {
+			continue
+		}
+		req.containers.Delete(containerName)
+		if req.containers.Len() == 0 {
+			req.containers = nil
+		}
+		ca.requests[name] = req
+		removed = true
+	}
+	if removed && !ca.hasBoundContainers() {
+		ca.ownerPod = ""
+	}
+	return removed
+}
+
+func (ca claimAllocation) hasBoundContainers() bool {
+	for _, req := range ca.requests {
+		if req.containers.Len() > 0 {
+			return true
 		}
 	}
+	return false
+}
+
+func (ca claimAllocation) clone() claimAllocation {
+	requests := make(map[string]requestAllocation, len(ca.requests))
+	for name, req := range ca.requests {
+		requests[name] = req.clone()
+	}
 	return claimAllocation{
+		claim:    ca.claim,
+		ownerPod: ca.ownerPod,
 		cpus:     ca.cpus.Clone(),
 		requests: requests,
 	}
 }
 
-// AllocationState is the single source of truth for CPU allocations.
+// AllocationState is the single source of truth for CPU allocations on a node.
+// It tracks two lifecycles:
+//   - DRA (claim-level): Reserve and Release add and remove prepared claim CPUs.
+//   - NRI (container-level): Bind, Unbind, and IsOwner attach containers within
+//     a claim's owning pod to individual requests of that claim.
 type AllocationState struct {
 	mu                       sync.RWMutex
+	nodeName                 string
 	availableCPUs            cpuset.CPUSet
 	reservedCPUs             cpuset.CPUSet
 	preparedCPUs             cpuset.CPUSet
+	sharedOnlyCPUs           cpuset.CPUSet
 	resourceClaimAllocations map[types.UID]claimAllocation
+	topologyFingerprint      string
+	intraPodSharingAllowed   bool
+}
+
+// AllocationStateConfig configures an AllocationState.
+type AllocationStateConfig struct {
+	NodeName     string
+	ReservedCPUs cpuset.CPUSet
+	// SharedOnlyCPUs are never claimed and always belong to the shared pool.
+	SharedOnlyCPUs         cpuset.CPUSet
+	IntraPodSharingAllowed bool
 }
 
 // AllocationSnapshot is a point-in-time summary of CPU allocation state.
@@ -195,20 +354,26 @@ type AllocationSnapshot struct {
 	ActiveResourceClaims int
 }
 
-// NewAllocationState creates a new AllocationState.
-func NewAllocationState(cpuTopology *cpuinfo.CPUTopology, reservedCPUs cpuset.CPUSet) *AllocationState {
+// NewAllocationState creates a new AllocationState bound to a node.
+func NewAllocationState(cpuTopology *cpuinfo.CPUTopology, config AllocationStateConfig) *AllocationState {
 	cpuIDs := []int{}
 	for cpuID := range cpuTopology.CPUDetails {
 		cpuIDs = append(cpuIDs, cpuID)
 	}
 	allCPUsSet := cpuset.New(cpuIDs...)
-	availableCPUs := allCPUsSet.Difference(reservedCPUs)
+	reservedCPUs := config.ReservedCPUs.Clone()
+	sharedOnlyCPUs := config.SharedOnlyCPUs.Clone()
+	availableCPUs := allCPUsSet.Difference(reservedCPUs).Difference(sharedOnlyCPUs)
 
 	return &AllocationState{
+		nodeName:                 config.NodeName,
 		availableCPUs:            availableCPUs,
 		reservedCPUs:             reservedCPUs,
 		preparedCPUs:             cpuset.New(),
+		sharedOnlyCPUs:           sharedOnlyCPUs,
 		resourceClaimAllocations: make(map[types.UID]claimAllocation),
+		topologyFingerprint:      MakeTopologyFingerprint(*cpuTopology),
+		intraPodSharingAllowed:   config.IntraPodSharingAllowed,
 	}
 }
 
@@ -216,133 +381,194 @@ func NewAllocationState(cpuTopology *cpuinfo.CPUTopology, reservedCPUs cpuset.CP
 // to shared containers and other exclusive claims until Unprepare. When shared
 // containers are present, the reservation must leave at least one CPU in the
 // shared pool because NRI cannot represent an empty CPUSet.
-func (s *AllocationState) Reserve(logger logr.Logger, claimUID types.UID, requests map[string]cpuset.CPUSet, hasSharedContainers bool) error {
-	logger = logger.WithValues("claimUID", claimUID)
-	newAllocation, err := newClaimAllocation(claimUID, requests)
+func (s *AllocationState) Reserve(logger logr.Logger, checkpointMgr checkpoint.Manager, claim ClaimIdentifier, requests map[string]cpuset.CPUSet, hasSharedContainers bool) error {
+	newAllocation, err := newClaimAllocation(claim, requests)
 	if err != nil {
 		return err
 	}
-	cpus := newAllocation.cpus
+	cpus := newAllocation.cpus // shortcut
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if allocation, ok := s.resourceClaimAllocations[claimUID]; ok {
-		if allocation.cpus.Equals(cpus) {
-			return nil
+	if !claim.Valid() {
+		return fmt.Errorf("invalid claim identifier %+v", claim)
+	}
+	if cpus.IsEmpty() {
+		return fmt.Errorf("claim %q has no CPUs", claim.UID)
+	}
+	if allocation, ok := s.resourceClaimAllocations[claim.UID]; ok {
+		if !allocation.cpus.Equals(cpus) {
+			return fmt.Errorf("claim %q is already prepared with CPUs %q (requested %q)", claim.UID, allocation.cpus.String(), cpus.String())
 		}
-		return fmt.Errorf("claim %q is already prepared with CPUs %q (requested %q)", claimUID, allocation.cpus.String(), cpus.String())
+		// Equal union CPUs can still have different per-request splits.
+		if !maps.EqualFunc(allocation.requests, requests, func(existing requestAllocation, want cpuset.CPUSet) bool {
+			return existing.cpus.Equals(want)
+		}) {
+			return fmt.Errorf("claim %q is already prepared with different per-request CPU allocations", claim.UID)
+		}
+		return nil
 	}
-	sharedCPUs := s.availableCPUs.Difference(s.preparedCPUs)
-	if !cpus.IsSubsetOf(sharedCPUs) {
-		return fmt.Errorf("claim %q has overlapping CPU assignment %q", claimUID, cpus.String())
+	if !cpus.IsSubsetOf(s.availableLocked()) {
+		return fmt.Errorf("claim %q has overlapping CPU assignment %q", claim.UID, cpus.String())
 	}
-	if hasSharedContainers && !cpus.IsEmpty() && sharedCPUs.Difference(cpus).IsEmpty() {
-		return fmt.Errorf("claim %q would exhaust the shared CPU pool while shared containers are running", claimUID)
+	if hasSharedContainers && s.sharedLocked().Difference(cpus).IsEmpty() {
+		return fmt.Errorf("claim %q would exhaust the shared CPU pool while shared containers are running", claim.UID)
 	}
-	s.resourceClaimAllocations[claimUID] = newAllocation
-	s.preparedCPUs = s.preparedCPUs.Union(cpus)
+	candidate := s.cloneLocked()
+	candidate.resourceClaimAllocations[claim.UID] = newAllocation
+	candidate.preparedCPUs = candidate.preparedCPUs.Union(cpus)
+	if err := s.commitLocked(logger, checkpointMgr, candidate); err != nil {
+		return err
+	}
 	logger.Info("reserved allocation for resource claim", "cpus", cpus.String())
 	return nil
 }
 
 // Release removes a prepared claim, releasing its CPUs and ownership.
-func (s *AllocationState) Release(logger logr.Logger, claimUID types.UID) {
-	logger = logger.WithValues("claimUID", claimUID)
+func (s *AllocationState) Release(logger logr.Logger, checkpointMgr checkpoint.Manager, claimUID types.UID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if allocInfo, ok := s.resourceClaimAllocations[claimUID]; ok {
-		s.removeLocked(claimUID)
-		logger.Info("removed allocation for resource claim", "cpus", allocInfo.cpus.String())
+	allocation, ok := s.resourceClaimAllocations[claimUID]
+	if !ok {
+		return nil
 	}
+	candidate := s.cloneLocked()
+	candidate.removeLocked(claimUID)
+	if err := s.commitLocked(logger, checkpointMgr, candidate); err != nil {
+		return err
+	}
+	logger.Info("removed allocation for resource claim", "cpus", allocation.cpus.String())
+	return nil
 }
 
-// Bind validates prepared allocations and atomically binds them to a container.
-// It returns only newly bound claims so callers can roll back their ownership.
-func (s *AllocationState) Bind(logger logr.Logger, podUID types.UID, containerName string, expected map[types.UID]cpuset.CPUSet) ([]types.UID, error) {
+// Bind validates prepared allocations and atomically binds containerName in
+// podUID to every entry in expected. Each claim can be owned by at most one
+// pod. When intra-pod sharing is disabled, a container cannot newly bind a
+// request that another container of the pod already holds.
+// It returns only newly bound entries so callers can roll back on failure.
+// TODO: split CPU validation from ownership binding in a follow-up cleanup.
+func (s *AllocationState) Bind(logger logr.Logger, checkpointMgr checkpoint.Manager, podUID types.UID, containerName string, expected map[ClaimRequest]cpuset.CPUSet) ([]ClaimRequest, error) {
 	if len(expected) == 0 {
 		return nil, ErrEmptyClaimList
 	}
+	if podUID == "" || containerName == "" {
+		return nil, fmt.Errorf("invalid container identity podUID=%q containerName=%q: provide both a pod UID and container name", podUID, containerName)
+	}
 	logger = logger.WithValues("podUID", podUID, "containerName", containerName)
-	curIdent := OwnerIdent{
-		PodUID:        podUID,
-		ContainerName: containerName,
-	}
-	// An empty owner would be stored as a real entry in the owner list.
-	if !curIdent.Assigned() {
-		return nil, fmt.Errorf("invalid claim owner podUID=%q containerName=%q: provide both a pod UID and container name", podUID, containerName)
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for claimUID, cpus := range expected {
-		allocation, ok := s.resourceClaimAllocations[claimUID]
+	candidate := s.cloneLocked()
+	var updated []ClaimRequest
+	for claimReq, cpus := range expected {
+		allocation, ok := candidate.resourceClaimAllocations[claimReq.ClaimUID]
 		if !ok {
-			return nil, UnknownClaimError{
-				ClaimUID: claimUID,
-			}
+			return nil, UnknownClaimError{ClaimUID: claimReq.ClaimUID}
 		}
-		if !allocation.cpus.Equals(cpus) {
-			return nil, ClaimCPUMismatchError{
-				ClaimUID: claimUID,
-				Expected: allocation.cpus,
-				Got:      cpus,
-			}
+		changedRequests, err := allocation.bind(claimReq, podUID, containerName, cpus, s.intraPodSharingAllowed)
+		if err != nil {
+			return nil, err
 		}
-		// Claims are not shareable yet, so any other owner is a conflict.
-		for _, owner := range allocation.AllClaimOwners() {
-			if !owner.Equal(curIdent) {
-				return nil, ClaimAlreadyBoundError{
-					ClaimUID: claimUID,
-					Owner:    owner,
-				}
-			}
-		}
-	}
-
-	updatedClaims := []types.UID{}
-	for claimUID := range expected {
-		allocation := s.resourceClaimAllocations[claimUID]
-		allocInfo, acquired := allocation.Acquire(curIdent)
-		if !acquired {
-			logger.V(2).Info("claim bound again to the same owner", "claimUID", claimUID)
+		if len(changedRequests) == 0 {
+			logger.V(2).Info("claim bound again to the same container", "claimUID", claimReq.ClaimUID, "request", claimReq.Request)
 			continue
 		}
-		s.resourceClaimAllocations[claimUID] = allocInfo
-		updatedClaims = append(updatedClaims, claimUID)
-		logger.V(4).Info("claim bound", "claimUID", claimUID)
-	}
-	return updatedClaims, nil
-}
-
-// Unbind detaches a claim from the container it was bound to, but doesn't release the prepared claim.
-func (s *AllocationState) Unbind(logger logr.Logger, claimUIDs ...types.UID) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, claimUID := range claimUIDs {
-		if allocation, ok := s.resourceClaimAllocations[claimUID]; ok {
-			previousOwners := allocation.AllClaimOwners()
-			s.resourceClaimAllocations[claimUID] = allocation.Release()
-			logger.V(4).Info("claim unbound", "claimUID", claimUID, "previousOwners", previousOwners)
+		candidate.resourceClaimAllocations[claimReq.ClaimUID] = allocation
+		for _, name := range changedRequests {
+			updated = append(updated, ClaimRequest{ClaimUID: claimReq.ClaimUID, Request: name})
 		}
 	}
+	if len(updated) == 0 {
+		return nil, nil
+	}
+	if err := s.commitLocked(logger, checkpointMgr, candidate); err != nil {
+		return nil, err
+	}
+	for _, claimReq := range updated {
+		logger.V(4).Info("claim bound", "claimUID", claimReq.ClaimUID, "request", claimReq.Request)
+	}
+	return updated, nil
 }
 
-// IsOwner checks if a claim, identified by its UID, is owned by the given container
-func (s *AllocationState) IsOwner(claimUID types.UID, podUID types.UID, containerName string) bool {
+// Unbind detaches containerName in podUID from the given claim requests without
+// releasing the prepared claims. If no bound containers remain on a claim, its
+// owning pod is cleared.
+func (s *AllocationState) Unbind(logger logr.Logger, checkpointMgr checkpoint.Manager, podUID types.UID, containerName string, requests ...ClaimRequest) error {
+	if len(requests) == 0 {
+		return nil
+	}
+	if podUID == "" || containerName == "" {
+		return fmt.Errorf("invalid container identity podUID=%q containerName=%q: provide both a pod UID and container name", podUID, containerName)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	candidate := s.cloneLocked()
+	changed := 0
+	for _, claimReq := range requests {
+		allocation, ok := candidate.resourceClaimAllocations[claimReq.ClaimUID]
+		if !ok {
+			logger.V(2).Info("claim was not reserved, ignored", "claimUID", claimReq.ClaimUID)
+			continue
+		}
+		if !allocation.unbind(claimReq, podUID, containerName) {
+			continue
+		}
+		candidate.resourceClaimAllocations[claimReq.ClaimUID] = allocation
+		logger.V(4).Info("unbinding claim", "claimUID", claimReq.ClaimUID, "request", claimReq.Request, "podUID", podUID, "containerName", containerName)
+		changed++
+	}
+	if changed == 0 {
+		return nil
+	}
+	if err := s.commitLocked(logger, checkpointMgr, candidate); err != nil {
+		return err
+	}
+	logger.V(4).Info("claim unbind completed", "requests", requests, "unbound", changed, "requested", len(requests))
+	return nil
+}
+
+// IsOwner reports whether containerName in podUID is bound to req.
+// When req.IsWholeClaim() is true, containerName must be bound to every request
+// of the claim.
+func (s *AllocationState) IsOwner(podUID types.UID, containerName string, req ClaimRequest) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	info, found := s.resourceClaimAllocations[claimUID]
-	if !found {
+	info, found := s.resourceClaimAllocations[req.ClaimUID]
+	if !found || info.ownerPod == "" || info.ownerPod != podUID {
 		return false
 	}
-	return slices.Contains(info.AllClaimOwners(), OwnerIdent{PodUID: podUID, ContainerName: containerName})
+	names, _, ok := info.resolveRequests(req)
+	if !ok {
+		return false
+	}
+	for _, name := range names {
+		if !info.requests[name].containers.Has(containerName) {
+			return false
+		}
+	}
+	return true
+}
+
+// GetAvailableCPUs returns the CPUs exclusive claims can still be prepared on.
+func (s *AllocationState) GetAvailableCPUs() cpuset.CPUSet {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.availableLocked()
 }
 
 // GetSharedCPUs returns CPUs available to shared containers.
 func (s *AllocationState) GetSharedCPUs() cpuset.CPUSet {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.sharedLocked()
+}
+
+func (s *AllocationState) availableLocked() cpuset.CPUSet {
 	return s.availableCPUs.Difference(s.preparedCPUs)
+}
+
+func (s *AllocationState) sharedLocked() cpuset.CPUSet {
+	return s.availableLocked().Union(s.sharedOnlyCPUs)
 }
 
 // GetResourceClaimAllocation returns the cpuset for a given resource claim.
@@ -351,6 +577,21 @@ func (s *AllocationState) GetResourceClaimAllocation(claimUID types.UID) (cpuset
 	defer s.mu.RUnlock()
 	allocation, ok := s.resourceClaimAllocations[claimUID]
 	return allocation.cpus, ok
+}
+
+// GetResourceClaimRequests returns a copy of the per-request CPU allocations for a claim.
+func (s *AllocationState) GetResourceClaimRequests(claimUID types.UID) (map[string]cpuset.CPUSet, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	allocation, ok := s.resourceClaimAllocations[claimUID]
+	if !ok {
+		return nil, false
+	}
+	requests := make(map[string]cpuset.CPUSet, len(allocation.requests))
+	for name, req := range allocation.requests {
+		requests[name] = req.cpus.Clone()
+	}
+	return requests, true
 }
 
 // GetReservedCPUs returns the set of reserved CPUs.
@@ -373,7 +614,7 @@ func (s *AllocationState) Snapshot() AllocationSnapshot {
 	defer s.mu.RUnlock()
 	return AllocationSnapshot{
 		AllocatedCPUs:        s.preparedCPUs.Size(),
-		AvailableCPUs:        s.availableCPUs.Difference(s.preparedCPUs).Size(),
+		AvailableCPUs:        s.availableLocked().Size(),
 		ReservedCPUs:         s.reservedCPUs.Size(),
 		ActiveResourceClaims: len(s.resourceClaimAllocations),
 	}
@@ -383,17 +624,51 @@ func (s *AllocationState) Snapshot() AllocationSnapshot {
 func (s *AllocationState) Clone() *AllocationState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.cloneLocked()
+}
+
+func (s *AllocationState) cloneEmptyLocked() *AllocationState {
+	return &AllocationState{
+		nodeName:                 s.nodeName,
+		availableCPUs:            s.availableCPUs.Clone(),
+		reservedCPUs:             s.reservedCPUs.Clone(),
+		preparedCPUs:             cpuset.New(),
+		sharedOnlyCPUs:           s.sharedOnlyCPUs.Clone(),
+		resourceClaimAllocations: make(map[types.UID]claimAllocation),
+		topologyFingerprint:      s.topologyFingerprint,
+		intraPodSharingAllowed:   s.intraPodSharingAllowed,
+	}
+}
+
+func (s *AllocationState) cloneLocked() *AllocationState {
 	allocations := make(map[types.UID]claimAllocation, len(s.resourceClaimAllocations))
 	for uid, info := range s.resourceClaimAllocations {
-		allocations[uid] = info.Clone()
+		allocations[uid] = info.clone()
 	}
 
 	return &AllocationState{
+		nodeName:                 s.nodeName,
 		availableCPUs:            s.availableCPUs.Clone(),
 		reservedCPUs:             s.reservedCPUs.Clone(),
 		preparedCPUs:             s.preparedCPUs.Clone(),
+		sharedOnlyCPUs:           s.sharedOnlyCPUs.Clone(),
 		resourceClaimAllocations: allocations,
+		topologyFingerprint:      s.topologyFingerprint,
+		intraPodSharingAllowed:   s.intraPodSharingAllowed,
 	}
+}
+
+func (s *AllocationState) commitLocked(logger logr.Logger, checkpointMgr checkpoint.Manager, candidate *AllocationState) error {
+	if err := candidate.storeStateLocked(logger, checkpointMgr); err != nil {
+		return err
+	}
+	s.applyLocked(candidate)
+	return nil
+}
+
+func (s *AllocationState) applyLocked(candidate *AllocationState) {
+	s.resourceClaimAllocations = candidate.resourceClaimAllocations
+	s.preparedCPUs = candidate.preparedCPUs
 }
 
 func (s *AllocationState) removeLocked(claimUID types.UID) {

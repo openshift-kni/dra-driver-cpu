@@ -20,19 +20,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"iter"
 	"math"
-	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/client"
 	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/discovery"
 	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/fixture"
 	e2enode "github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/node"
 	e2epod "github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/pod"
+	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/portforward"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	dto "github.com/prometheus/client_model/go"
@@ -43,6 +43,7 @@ import (
 	resourcev1 "k8s.io/api/resource/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/cpuset"
 )
 
@@ -77,23 +78,26 @@ func (s allocationMetricSnapshot) String() string {
 // again when the workload stops.
 var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), func() {
 
-	var dracpuTesterImage string
-	var rootFxt *fixture.Fixture
-	var metricsFxt *fixture.Fixture
-	var targetNode *v1.Node
-	var daemonSet *appsv1.DaemonSet
-	var orgDaemonSet *appsv1.DaemonSet
-	var cfgValues driverConfigValues
-	var claimSpec resourcev1.ResourceClaimSpec
-	var rawMetrics string
-	var allocBaseline allocationMetricSnapshot
+	var (
+		dracpuTesterImage string
+		rootFxt           *fixture.Fixture
+		metricsFxt        *fixture.Fixture
+		targetNode        *v1.Node
+		daemonSet         *appsv1.DaemonSet
+		orgDaemonSet      *appsv1.DaemonSet
+		cfgValues         driverConfigValues
+		claimSpec         resourcev1.ResourceClaimSpec
+		portForwardConfig *rest.Config
+		baselineMetrics   string
+		allocBaseline     allocationMetricSnapshot
+	)
 
 	ginkgo.BeforeEach(func(ctx context.Context) {
 		dracpuTesterImage = os.Getenv("DRACPU_E2E_TEST_IMAGE")
 		gomega.Expect(dracpuTesterImage).ToNot(gomega.BeEmpty(), "missing environment variable DRACPU_E2E_TEST_IMAGE")
 
 		var err error
-		rootFxt, err = fixture.ForGinkgo()
+		rootFxt, err = fixture.New(ginkgo.GinkgoLogr)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot create root fixture: %v", err)
 		metricsFxt = rootFxt.WithPrefix("metrics")
 		gomega.Expect(metricsFxt.Setup(ctx)).To(gomega.Succeed())
@@ -121,6 +125,12 @@ var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), 
 			}
 			availableCPUs, err := discoverAvailableCPUs(ctx, metricsFxt, targetNode.Name, dracpuTesterImage, reservedCPUs)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			if len(cfgValues.SharedOnlyCPUs) > 0 {
+				// The driver rejects an opaque cpuset that names a shared-only CPU.
+				sharedOnlyCPUs, err := cpuset.Parse(cfgValues.SharedOnlyCPUs)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred())
+				availableCPUs = availableCPUs.Difference(sharedOnlyCPUs)
+			}
 			if availableCPUs.Size() == 0 {
 				ginkgo.Skip(fmt.Sprintf("no allocatable CPUs left on node %q", targetNode.Name))
 			}
@@ -131,9 +141,13 @@ var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), 
 			claimSpec = makeResourceClaimSpec(1, cpuDeviceMode == "grouped")
 		}
 
-		rawMetrics, err = getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
-		allocBaseline, err = parseAllocationMetricSnapshot(rawMetrics)
+		portForwardConfig, err = client.NewK8SConfig()
+		gomega.Expect(err).NotTo(gomega.HaveOccurred(), "load kubeconfig for driver port-forward")
+		withDriverMetrics(ctx, metricsFxt.K8SClientset, portForwardConfig, targetNode.Name, func(metricsURL string) {
+			baselineMetrics, err = portforward.GetHTTPEndpoint(ctx, metricsURL)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch baseline metrics")
+		})
+		allocBaseline, err = parseAllocationMetricSnapshot(baselineMetrics)
 		gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
 		expectBasicMetricPropertiesNow(allocBaseline)
 		if allocBaseline.AvailableCPUs < 1 {
@@ -159,19 +173,21 @@ var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), 
 			createdPod, err := e2epod.CreateSync(ctx, metricsFxt.K8SClientset, testerPod)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-			ginkgo.By("verifying allocation metrics reflect the new claim")
-			gomega.Eventually(func(g gomega.Gomega) {
-				rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
-				snapshot, err := parseAllocationMetricSnapshot(rawMetrics)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
-				expectBasicMetricProperties(g, snapshot)
-				g.Expect(snapshot.TotalCPUs()).To(gomega.Equal(allocBaseline.TotalCPUs()))
-				g.Expect(snapshot.AllocatedCPUs).To(gomega.Equal(allocBaseline.AllocatedCPUs + 1))
-				g.Expect(snapshot.AvailableCPUs).To(gomega.Equal(allocBaseline.AvailableCPUs - 1))
-				g.Expect(snapshot.ReservedCPUs).To(gomega.Equal(allocBaseline.ReservedCPUs))
-				g.Expect(snapshot.ActiveResourceClaims).To(gomega.Equal(allocBaseline.ActiveResourceClaims + 1))
-			}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+			withDriverMetrics(ctx, metricsFxt.K8SClientset, portForwardConfig, targetNode.Name, func(metricsURL string) {
+				ginkgo.By("verifying allocation metrics reflect the new claim")
+				gomega.Eventually(func(g gomega.Gomega) {
+					rawMetrics, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
+					snapshot, err := parseAllocationMetricSnapshot(rawMetrics)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
+					expectBasicMetricProperties(g, snapshot)
+					g.Expect(snapshot.TotalCPUs()).To(gomega.Equal(allocBaseline.TotalCPUs()))
+					g.Expect(snapshot.AllocatedCPUs).To(gomega.Equal(allocBaseline.AllocatedCPUs + 1))
+					g.Expect(snapshot.AvailableCPUs).To(gomega.Equal(allocBaseline.AvailableCPUs - 1))
+					g.Expect(snapshot.ReservedCPUs).To(gomega.Equal(allocBaseline.ReservedCPUs))
+					g.Expect(snapshot.ActiveResourceClaims).To(gomega.Equal(allocBaseline.ActiveResourceClaims + 1))
+				}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+			})
 
 			ginkgo.DeferCleanup(func(ctx context.Context) {
 				restoreDriverDaemonSet(ctx, rootFxt.K8SClientset, orgDaemonSet)
@@ -184,39 +200,38 @@ var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), 
 			ginkgo.By("restoring the driver on the target node")
 			restoreDriverDaemonSet(ctx, rootFxt.K8SClientset, orgDaemonSet)
 			waitForDriverPodReadyOnNode(ctx, rootFxt.K8SClientset, targetNode.Name)
+			withDriverMetrics(ctx, metricsFxt.K8SClientset, portForwardConfig, targetNode.Name, func(metricsURL string) {
+				ginkgo.By("verifying allocation metrics were rebuilt after restart")
+				gomega.Eventually(func(g gomega.Gomega) {
+					rawMetrics, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
+					snapshot, err := parseAllocationMetricSnapshot(rawMetrics)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
+					expectBasicMetricProperties(g, snapshot)
+					g.Expect(snapshot.TotalCPUs()).To(gomega.Equal(allocBaseline.TotalCPUs()))
+					g.Expect(snapshot.AllocatedCPUs).To(gomega.Equal(allocBaseline.AllocatedCPUs + 1))
+					g.Expect(snapshot.AvailableCPUs).To(gomega.Equal(allocBaseline.AvailableCPUs - 1))
+					g.Expect(snapshot.ReservedCPUs).To(gomega.Equal(allocBaseline.ReservedCPUs))
+					g.Expect(snapshot.ActiveResourceClaims).To(gomega.Equal(allocBaseline.ActiveResourceClaims + 1))
+				}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
 
-			ginkgo.By("verifying allocation metrics were rebuilt after restart")
-			gomega.Eventually(func(g gomega.Gomega) {
-				rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
-				snapshot, err := parseAllocationMetricSnapshot(rawMetrics)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
-				expectBasicMetricProperties(g, snapshot)
-				g.Expect(snapshot.TotalCPUs()).To(gomega.Equal(allocBaseline.TotalCPUs()))
-				g.Expect(snapshot.AllocatedCPUs).To(gomega.Equal(allocBaseline.AllocatedCPUs + 1))
-				g.Expect(snapshot.AvailableCPUs).To(gomega.Equal(allocBaseline.AvailableCPUs - 1))
-				g.Expect(snapshot.ReservedCPUs).To(gomega.Equal(allocBaseline.ReservedCPUs))
-				g.Expect(snapshot.ActiveResourceClaims).To(gomega.Equal(allocBaseline.ActiveResourceClaims + 1))
-			}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
-
-			ginkgo.By("deleting the workload and verifying allocation metrics return to baseline")
-			gomega.Expect(e2epod.DeleteSync(ctx, metricsFxt.K8SClientset, createdPod)).To(gomega.Succeed(), "cannot delete tester pod %s", e2epod.Identify(createdPod))
-			gomega.Eventually(func(g gomega.Gomega) {
-				rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
-				snapshot, err := parseAllocationMetricSnapshot(rawMetrics)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
-				expectBasicMetricProperties(g, snapshot)
-				g.Expect(snapshot).To(gomega.Equal(allocBaseline))
-			}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+				ginkgo.By("deleting the workload and verifying allocation metrics return to baseline")
+				gomega.Expect(e2epod.DeleteSync(ctx, metricsFxt.K8SClientset, createdPod)).To(gomega.Succeed(), "cannot delete tester pod %s", e2epod.Identify(createdPod))
+				gomega.Eventually(func(g gomega.Gomega) {
+					rawMetrics, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw allocation metrics")
+					snapshot, err := parseAllocationMetricSnapshot(rawMetrics)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline allocation metrics")
+					expectBasicMetricProperties(g, snapshot)
+					g.Expect(snapshot).To(gomega.Equal(allocBaseline))
+				}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+			})
 		})
 	})
 
 	ginkgo.Context("NRI specific", func() {
 		ginkgo.It("reconciles metrics across driver restart and workload deletion", func(ctx context.Context) {
-			rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch baseline NRI metrics")
-			baseline, err := parseNRIMetricSnapshot(rawMetrics)
+			baseline, err := parseNRIMetricSnapshot(baselineMetrics)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline NRI metrics")
 			expectBasicNRIMetricPropertiesNow(baseline)
 
@@ -235,24 +250,26 @@ var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), 
 			createdPod, err := e2epod.CreateSync(ctx, metricsFxt.K8SClientset, testerPod)
 			gomega.Expect(err).ToNot(gomega.HaveOccurred())
 
-			ginkgo.By("verifying NRI metrics reflect the new claim")
-			gomega.Eventually(func(g gomega.Gomega) {
-				rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw NRI metrics snapshot")
-				snapshot, err := parseNRIMetricSnapshot(rawMetrics)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse raw NRI metrics snapshot")
-				expectBasicNRIMetricProperties(g, snapshot)
-				for key := range expectedNRIMetricKeys() {
-					if key.Name != "dra_cpu_nri_create_container_duration_seconds" {
-						continue
+			withDriverMetrics(ctx, metricsFxt.K8SClientset, portForwardConfig, targetNode.Name, func(metricsURL string) {
+				ginkgo.By("verifying NRI metrics reflect the new claim")
+				gomega.Eventually(func(g gomega.Gomega) {
+					rawMetrics, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw NRI metrics snapshot")
+					snapshot, err := parseNRIMetricSnapshot(rawMetrics)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse raw NRI metrics snapshot")
+					expectBasicNRIMetricProperties(g, snapshot)
+					for key := range expectedNRIMetricKeys() {
+						if key.Name != "dra_cpu_nri_create_container_duration_seconds" {
+							continue
+						}
+						var delta uint64
+						if key.Result == "success" && key.CPUAllocationMode == "exclusive" {
+							delta = 1
+						}
+						expectNRIChange(g, baseline, snapshot, delta, key)
 					}
-					var delta uint64
-					if key.Result == "success" && key.CPUAllocationMode == "exclusive" {
-						delta = 1
-					}
-					expectNRIChange(g, baseline, snapshot, delta, key)
-				}
-			}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+				}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+			})
 
 			ginkgo.DeferCleanup(func(ctx context.Context) {
 				restoreDriverDaemonSet(ctx, metricsFxt.K8SClientset, orgDaemonSet)
@@ -265,59 +282,60 @@ var _ = ginkgo.When("checking metrics", ginkgo.Serial, ginkgo.Label("metrics"), 
 			ginkgo.By("restoring the driver on the target node")
 			restoreDriverDaemonSet(ctx, metricsFxt.K8SClientset, orgDaemonSet)
 			waitForDriverPodReadyOnNode(ctx, metricsFxt.K8SClientset, targetNode.Name)
+			withDriverMetrics(ctx, metricsFxt.K8SClientset, portForwardConfig, targetNode.Name, func(metricsURL string) {
+				rawMetricsRestarted, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch baseline NRI metrics post driver restart")
+				baselineRestarted, err := parseNRIMetricSnapshot(rawMetricsRestarted)
+				gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline NRI metrics post driver restart")
+				expectBasicNRIMetricPropertiesNow(baselineRestarted)
 
-			rawMetricsRestarted, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch baseline NRI metrics post driver restart")
-			baselineRestarted, err := parseNRIMetricSnapshot(rawMetricsRestarted)
-			gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse baseline NRI metrics post driver restart")
-			expectBasicNRIMetricPropertiesNow(baselineRestarted)
+				ginkgo.By("verifying NRI metrics correctly reflect synchronization on restart")
+				gomega.Eventually(func(g gomega.Gomega) {
+					rawMetrics, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw NRI metrics snapshot")
+					snapshot, err := parseNRIMetricSnapshot(rawMetrics)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse raw NRI metrics snapshot")
+					expectBasicNRIMetricProperties(g, snapshot)
 
-			ginkgo.By("verifying NRI metrics correctly reflect synchronization on restart")
-			gomega.Eventually(func(g gomega.Gomega) {
-				rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw NRI metrics snapshot")
-				snapshot, err := parseNRIMetricSnapshot(rawMetrics)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse raw NRI metrics snapshot")
-				expectBasicNRIMetricProperties(g, snapshot)
-
-				for result, expectedCount := range map[string]uint64{
-					"success": 1,
-					"error":   0,
-					"unknown": 0,
-				} {
-					key := nriMetricKey{Name: "dra_cpu_nri_synchronize_duration_seconds", Result: result}
-					syncHist, ok := snapshot.Histograms[key]
-					g.Expect(ok).To(gomega.BeTrue(), "missing metric for %s synchronize", result)
-					g.Expect(syncHist.Count).To(gomega.Equal(expectedCount), "unexpected synchronize %s count %d", result, syncHist.Count)
-				}
-			}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
-
-			ginkgo.By("deleting the workload and verifying NRI metrics update accordingly")
-			gomega.Expect(e2epod.DeleteSync(ctx, metricsFxt.K8SClientset, createdPod)).To(gomega.Succeed(), "cannot delete tester pod %s", e2epod.Identify(createdPod))
-			gomega.Eventually(func(g gomega.Gomega) {
-				rawMetrics, err := getDriverRawMetrics(ctx, metricsFxt, targetNode.Name)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw NRI metrics snapshot")
-				snapshot, err := parseNRIMetricSnapshot(rawMetrics)
-				g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse raw NRI metrics snapshot")
-				expectBasicNRIMetricProperties(g, snapshot)
-				for key := range expectedNRIMetricKeys() {
-					if key.Name != "dra_cpu_nri_stop_container_duration_seconds" {
-						continue
+					for result, expectedCount := range map[string]uint64{
+						"success": 1,
+						"error":   0,
+						"unknown": 0,
+					} {
+						key := nriMetricKey{Name: "dra_cpu_nri_synchronize_duration_seconds", Result: result}
+						syncHist, ok := snapshot.Histograms[key]
+						g.Expect(ok).To(gomega.BeTrue(), "missing metric for %s synchronize", result)
+						g.Expect(syncHist.Count).To(gomega.Equal(expectedCount), "unexpected synchronize %s count %d", result, syncHist.Count)
 					}
-					var delta uint64
-					if key.Result == "success" && key.CPUAllocationMode == "exclusive" {
-						delta = 1
+				}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+
+				ginkgo.By("deleting the workload and verifying NRI metrics update accordingly")
+				gomega.Expect(e2epod.DeleteSync(ctx, metricsFxt.K8SClientset, createdPod)).To(gomega.Succeed(), "cannot delete tester pod %s", e2epod.Identify(createdPod))
+				gomega.Eventually(func(g gomega.Gomega) {
+					rawMetrics, err := portforward.GetHTTPEndpoint(ctx, metricsURL)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot fetch raw NRI metrics snapshot")
+					snapshot, err := parseNRIMetricSnapshot(rawMetrics)
+					g.Expect(err).ToNot(gomega.HaveOccurred(), "cannot parse raw NRI metrics snapshot")
+					expectBasicNRIMetricProperties(g, snapshot)
+					for key := range expectedNRIMetricKeys() {
+						if key.Name != "dra_cpu_nri_stop_container_duration_seconds" {
+							continue
+						}
+						var delta uint64
+						if key.Result == "success" && key.CPUAllocationMode == "exclusive" {
+							delta = 1
+						}
+						expectNRIChange(g, baselineRestarted, snapshot, delta, key)
 					}
-					expectNRIChange(g, baselineRestarted, snapshot, delta, key)
-				}
-				for key := range expectedNRIMetricKeys() {
-					if key.Name != "dra_cpu_nri_remove_container_duration_seconds" {
-						continue
+					for key := range expectedNRIMetricKeys() {
+						if key.Name != "dra_cpu_nri_remove_container_duration_seconds" {
+							continue
+						}
+						delta := uint64(0)
+						expectNRIChange(g, baselineRestarted, snapshot, delta, key)
 					}
-					delta := uint64(0)
-					expectNRIChange(g, baselineRestarted, snapshot, delta, key)
-				}
-			}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+				}).WithTimeout(driverPodPollTimeout).WithPolling(driverPodPollInterval).Should(gomega.Succeed())
+			})
 		})
 	})
 })
@@ -342,46 +360,6 @@ func discoverAvailableCPUs(ctx context.Context, fxt *fixture.Fixture, nodeName, 
 
 	allocatableCPUs := makeCPUSetFromDiscoveredCPUInfo(targetNodeCPUInfo)
 	return allocatableCPUs.Difference(reservedCPUs), nil
-}
-
-func getDriverRawMetrics(ctx context.Context, fxt *fixture.Fixture, nodeName string) (string, error) {
-	dracpuPod, err := e2epod.GetDRACPUPod(ctx, fxt.K8SClientset, nodeName, daemonSetNamespace)
-	if err != nil {
-		return "", err
-	}
-
-	podIP, err := waitForPodIP(ctx, fxt.K8SClientset, dracpuPod.Name)
-	if err != nil {
-		return "", err
-	}
-
-	rawMetrics, err := getMetricsFromPodIP(podIP)
-	if err != nil {
-		return "", fmt.Errorf("cannot get metrics from the dracpu pod: %w", err)
-	}
-	return rawMetrics, nil
-}
-
-func metricsURL(podIP string) string {
-	return fmt.Sprintf("http://%s:%d%s", podIP, driverHTTPPort, metricsPath)
-}
-
-func getMetricsFromPodIP(podIP string) (string, error) {
-	httpClient := &http.Client{Timeout: 10 * time.Second}
-	resp, err := httpClient.Get(metricsURL(podIP)) //nolint:noctx // httpClient.Timeout covers this
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s returned %d: %s", metricsURL(podIP), resp.StatusCode, string(bodyBytes))
-	}
-	return string(bodyBytes), nil
 }
 
 func parseAllocationMetricSnapshot(rawMetrics string) (allocationMetricSnapshot, error) {
@@ -441,11 +419,14 @@ func readSingleGaugeMetric(families map[string]*dto.MetricFamily, metricName str
 }
 
 func expectBasicMetricProperties(g gomega.Gomega, snapshot allocationMetricSnapshot) {
-	g.Expect(snapshot.AllocatedCPUs).To(gomega.BeNumerically(">=", 0), "allocated CPUs must be non-negative")
-	g.Expect(snapshot.AvailableCPUs).To(gomega.BeNumerically(">=", 0), "available CPUs must be non-negative")
-	g.Expect(snapshot.ReservedCPUs).To(gomega.BeNumerically(">=", 0), "reserved CPUs must be non-negative")
-	g.Expect(snapshot.ActiveResourceClaims).To(gomega.BeNumerically(">=", 0), "active resource claims must be non-negative")
-	g.Expect(snapshot.TotalCPUs()).To(gomega.BeNumerically(">", 0), "total CPUs derived from metrics must be positive")
+	ginkgo.GinkgoHelper()
+	// Eventually captures assertion locations without consulting Ginkgo helpers;
+	// the offset points failures at this helper's caller.
+	g.ExpectWithOffset(1, snapshot.AllocatedCPUs).To(gomega.BeNumerically(">=", 0), "allocated CPUs must be non-negative")
+	g.ExpectWithOffset(1, snapshot.AvailableCPUs).To(gomega.BeNumerically(">=", 0), "available CPUs must be non-negative")
+	g.ExpectWithOffset(1, snapshot.ReservedCPUs).To(gomega.BeNumerically(">=", 0), "reserved CPUs must be non-negative")
+	g.ExpectWithOffset(1, snapshot.ActiveResourceClaims).To(gomega.BeNumerically(">=", 0), "active resource claims must be non-negative")
+	g.ExpectWithOffset(1, snapshot.TotalCPUs()).To(gomega.BeNumerically(">", 0), "total CPUs derived from metrics must be positive")
 }
 
 func expectBasicMetricPropertiesNow(snapshot allocationMetricSnapshot) {
@@ -569,12 +550,15 @@ type nriMetricSnapshot struct {
 }
 
 func expectNRIChange(g gomega.Gomega, prev, cur nriMetricSnapshot, delta uint64, key nriMetricKey) {
+	ginkgo.GinkgoHelper()
+	// Eventually captures assertion locations without consulting Ginkgo helpers;
+	// the offset points failures at this helper's caller.
 	prevHist, ok := prev.Histograms[key]
-	g.Expect(ok).To(gomega.BeTrue(), "missing previous sample for %q", key)
+	g.ExpectWithOffset(1, ok).To(gomega.BeTrue(), "missing previous sample for %q", key)
 	curHist, ok := cur.Histograms[key]
-	g.Expect(ok).To(gomega.BeTrue(), "missing current sample for %q", key)
+	g.ExpectWithOffset(1, ok).To(gomega.BeTrue(), "missing current sample for %q", key)
 	dt := curHist.Count - prevHist.Count
-	g.Expect(dt).To(gomega.Equal(delta), "computed delta %d different from expected delta %d", dt, delta)
+	g.ExpectWithOffset(1, dt).To(gomega.Equal(delta), "computed delta %d different from expected delta %d", dt, delta)
 }
 
 func expectBasicNRIMetricPropertiesNow(snapshot nriMetricSnapshot) {

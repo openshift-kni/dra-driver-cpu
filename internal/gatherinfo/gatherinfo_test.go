@@ -32,7 +32,7 @@ import (
 )
 
 func TestRunWritesReportFile(t *testing.T) {
-	setupFakeHostWithConfig(t, "reservedCPUs: \"4-7\"\ncpuDeviceMode: individual\ngroupBy: socket\nhostnameOverride: node-a\n", "--v=4", "--logging-format=json")
+	setupFakeHostWithConfig(t, "reservedCPUs: \"4-7\"\nsharedOnlyCPUs: \"6-7\"\ncpuDeviceMode: individual\ngroupBy: socket\nhostnameOverride: node-a\n", "--v=4", "--logging-format=json")
 
 	outputDir := filepath.Join(t.TempDir(), "reports")
 	err := gatherinfo.Run([]string{"--output-dir=" + outputDir}, gatherinfo.Options{}, logr.Discard())
@@ -62,6 +62,9 @@ func TestRunWritesReportFile(t *testing.T) {
 	if report.DriverConfig.ReservedCPUs != "4-7" {
 		t.Fatalf("reservedCPUs = %q, want 4-7", report.DriverConfig.ReservedCPUs)
 	}
+	if report.DriverConfig.SharedOnlyCPUs != "6-7" {
+		t.Fatalf("sharedOnlyCPUs = %q, want 6-7", report.DriverConfig.SharedOnlyCPUs)
+	}
 	if report.DriverConfig.CPUDeviceMode != device.CPU_DEVICE_MODE_INDIVIDUAL {
 		t.Fatalf("cpuDeviceMode = %q, want %q", report.DriverConfig.CPUDeviceMode, device.CPU_DEVICE_MODE_INDIVIDUAL)
 	}
@@ -87,6 +90,9 @@ func TestRunWritesReportToStdout(t *testing.T) {
 	assertCommonReport(t, report)
 	if report.DriverConfig.GroupBy != device.GROUP_BY_SOCKET {
 		t.Fatalf("groupBy = %q, want %q", report.DriverConfig.GroupBy, device.GROUP_BY_SOCKET)
+	}
+	if got := report.DriverConfig.CheckpointDir; got != "/run/dra-driver-cpu" {
+		t.Fatalf("checkpointDir = %q, want /run/dra-driver-cpu", got)
 	}
 }
 
@@ -189,27 +195,68 @@ func TestRunFailsWhenDriverProcessIsMissing(t *testing.T) {
 	}
 }
 
-// TestRunReadsConfigFile: config-file values appear in the report when --config is used.
+// TestRunReadsConfigFile: config-file values and CLI flags appear in the report when --config is used.
 func TestRunReadsConfigFile(t *testing.T) {
 	driverRoot := t.TempDir()
 	configPath := "/etc/dra-driver-cpu/driver-config.yaml"
-	writeTestFile(t, filepath.Join(driverRoot, strings.TrimPrefix(configPath, "/")), []byte("reservedCPUs: \"2-3\"\n"))
+	writeTestFile(t, filepath.Join(driverRoot, strings.TrimPrefix(configPath, "/")), []byte("reservedCPUs: \"2-3\"\ncheckpointDir: /custom/checkpoints\n"))
 
-	hostRoot := setupFakeHost(t, []byte("/dracpu\x00--config="+configPath+"\x00"))
-	if err := os.Symlink(driverRoot, filepath.Join(hostRoot, "proc", "42", "root")); err != nil {
-		t.Fatalf("create driver root link: %v", err)
+	cases := []struct {
+		name                string
+		args                []string
+		wantExposePCIeRoots bool
+		wantKubeletRootDir  string
+	}{
+		{
+			name: "equals config flag",
+			args: []string{"--config=" + configPath},
+		},
+		{
+			name:                "valueless bool flag before config flag",
+			args:                []string{"--expose-pcie-roots", "--config", configPath},
+			wantExposePCIeRoots: true,
+		},
+		{
+			name:                "valueless bool flag with unknown and spaced flags",
+			args:                []string{"--expose-pcie-roots", "--v", "4", "--kubelet-root-dir", "/var/lib/custom-kubelet", "--config", configPath},
+			wantExposePCIeRoots: true,
+			wantKubeletRootDir:  "/var/lib/custom-kubelet",
+		},
+		{
+			name: "explicit bool false overrides valueless flag",
+			args: []string{"--expose-pcie-roots", "--expose-pcie-roots=false", "--config", configPath},
+		},
 	}
 
-	stdout, err := captureStdout(t, func() error {
-		return gatherinfo.Run([]string{"--stdout"}, gatherinfo.Options{}, logr.Discard())
-	})
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmdline := "/dracpu\x00" + strings.Join(tc.args, "\x00") + "\x00"
+			hostRoot := setupFakeHost(t, []byte(cmdline))
+			if err := os.Symlink(driverRoot, filepath.Join(hostRoot, "proc", "42", "root")); err != nil {
+				t.Fatalf("create driver root link: %v", err)
+			}
 
-	report := readReport(t, []byte(stdout))
-	if report.DriverConfig.ReservedCPUs != "2-3" {
-		t.Fatalf("reservedCPUs = %q, want 2-3 (from config file)", report.DriverConfig.ReservedCPUs)
+			stdout, err := captureStdout(t, func() error {
+				return gatherinfo.Run([]string{"--stdout"}, gatherinfo.Options{}, logr.Discard())
+			})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+
+			report := readReport(t, []byte(stdout))
+			if report.DriverConfig.ReservedCPUs != "2-3" {
+				t.Fatalf("reservedCPUs = %q, want 2-3 (from config file)", report.DriverConfig.ReservedCPUs)
+			}
+			if got := report.DriverConfig.CheckpointDir; got != "/custom/checkpoints" {
+				t.Fatalf("checkpointDir = %q, want /custom/checkpoints (from config file)", got)
+			}
+			if report.DriverConfig.ExposePCIeRoots != tc.wantExposePCIeRoots {
+				t.Errorf("exposePCIeRoots = %v, want %v", report.DriverConfig.ExposePCIeRoots, tc.wantExposePCIeRoots)
+			}
+			if tc.wantKubeletRootDir != "" && report.DriverConfig.KubeletRootDir != tc.wantKubeletRootDir {
+				t.Errorf("kubeletRootDir = %q, want %q", report.DriverConfig.KubeletRootDir, tc.wantKubeletRootDir)
+			}
+		})
 	}
 }
 

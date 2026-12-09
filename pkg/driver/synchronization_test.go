@@ -24,6 +24,8 @@ import (
 
 	"github.com/containerd/nri/pkg/api"
 	"github.com/go-logr/logr/testr"
+	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/cpuinfo"
+	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/device"
 	cpumetrics "github.com/kubernetes-sigs/dra-driver-cpu/pkg/metrics"
 	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/store"
 	"github.com/stretchr/testify/require"
@@ -59,8 +61,35 @@ func TestSynchronizeFailurePreservesState(t *testing.T) {
 	require.Same(t, oldPods, d.podState)
 	require.Equal(t, oldMetrics, recorder.state)
 	require.True(t, d.allocationState.GetPreparedCPUs().IsEmpty())
-	require.False(t, d.allocationState.IsOwner("full", types.UID(pod.Uid), "app"))
+	require.False(t, d.allocationState.IsOwner(types.UID(pod.Uid), "app", store.ClaimRequest{ClaimUID: "full"}))
 	require.False(t, d.hasSynchronized)
+}
+
+// Counterpart without shared-only CPUs: TestSynchronizeFailurePreservesState.
+func TestSynchronizeSharedOnlyCPUsRecoversExhaustedPool(t *testing.T) {
+	infos := mockCPUInfos_SingleSocket_4CPUS_HT
+	d, err := New(testr.New(t), Providers{CPUInfo: &cpuinfo.MockCPUInfoProvider{CPUInfos: infos}, SysFS: testSysFS(infos)}, &Config{
+		CheckpointDir: t.TempDir(),
+		DriverName:    testDriverName, NodeName: testNodeName,
+		SharedOnlyCPUs: cpuset.New(0),
+		CPUDeviceMode:  device.CPU_DEVICE_MODE_GROUPED, CPUDeviceGroupBy: device.GROUP_BY_SOCKET,
+	})
+	require.NoError(t, err)
+	allocatable := cpuset.New(1, 2, 3)
+	d.cdiMgr = newMockCdiMgrWithAllocations(map[types.UID]cpuset.CPUSet{"full": allocatable})
+	pod := &api.PodSandbox{Id: "sandbox", Uid: "pod"}
+	updates, err := d.Synchronize(t.Context(), []*api.PodSandbox{pod}, []*api.Container{
+		{Id: "exclusive", Name: "app", PodSandboxId: pod.Id, Env: []string{"DRA_CPUSET_full=1-3"}},
+		{Id: "shared", Name: "sidecar", PodSandboxId: pod.Id},
+	})
+	require.NoError(t, err)
+	require.True(t, d.hasSynchronized)
+	require.True(t, d.allocationState.GetSharedCPUs().Equals(cpuset.New(0)))
+	require.True(t, d.allocationState.IsOwner(types.UID(pod.Uid), "app", store.ClaimRequest{ClaimUID: "full"}))
+	require.ElementsMatch(t, []*api.ContainerUpdate{
+		{ContainerId: "exclusive", Linux: &api.LinuxContainerUpdate{Resources: &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "1-3"}}}},
+		{ContainerId: "shared", Linux: &api.LinuxContainerUpdate{Resources: &api.LinuxResources{Cpu: &api.LinuxCPU{Cpus: "0"}}}},
+	}, updates)
 }
 
 func TestSynchronizeRetainsPreparedClaimAndOwner(t *testing.T) {
@@ -89,7 +118,7 @@ func TestSynchronizeRetainsPreparedClaimAndOwner(t *testing.T) {
 	cpus, found := d.allocationState.GetResourceClaimAllocation(claim.UID)
 	require.True(t, found)
 	require.Equal(t, "0", cpus.String())
-	require.True(t, d.allocationState.IsOwner(claim.UID, types.UID(pod.Uid), "app"))
+	require.True(t, d.allocationState.IsOwner(types.UID(pod.Uid), "app", store.ClaimRequest{ClaimUID: claim.UID}))
 	require.Nil(t, d.podState.GetContainerState("old-pod", "old-shared"))
 	// Ownership survives an empty snapshot as well.
 	_, err = d.Synchronize(t.Context(), nil, nil)
@@ -101,7 +130,9 @@ func TestSynchronizeRetainsPreparedClaimAndOwner(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestWarmSynchronizeRejectsConflictingClaims(t *testing.T) {
+// A container whose runtime state disagrees with a prepared claim is skipped:
+// the prepared allocation and owner win, and the rest of the node still recovers.
+func TestWarmSynchronizeSkipsConflictingClaims(t *testing.T) {
 	testCases := []struct {
 		name   string
 		mutate func(*mockCdiMgr, *api.Container)
@@ -109,7 +140,7 @@ func TestWarmSynchronizeRejectsConflictingClaims(t *testing.T) {
 		{
 			name: "missing CDI",
 			mutate: func(cdi *mockCdiMgr, _ *api.Container) {
-				delete(cdi.devices, getCDIDeviceName("a"))
+				delete(cdi.specs, getCDISpecKey("a"))
 			},
 		},
 		{
@@ -134,19 +165,23 @@ func TestWarmSynchronizeRejectsConflictingClaims(t *testing.T) {
 			cdi := newMockCdiMgrWithAllocations(map[types.UID]cpuset.CPUSet{"a": cpuset.New(0)})
 			d.cdiMgr = cdi
 			logger := testr.New(t)
-			require.NoError(t, d.allocationState.Reserve(logger, "a", map[string]cpuset.CPUSet{"": cpuset.New(0)}, false))
-			_, err = d.allocationState.Bind(logger, "pod", "app", map[types.UID]cpuset.CPUSet{"a": cpuset.New(0)})
+			require.NoError(t, d.allocationState.Reserve(logger, noop, store.ClaimIdentifier{UID: "a"}, fullClaimRequest(cpuset.New(0)), false))
+			_, err = d.allocationState.Bind(logger, noop, "pod", "app", map[store.ClaimRequest]cpuset.CPUSet{{ClaimUID: "a"}: cpuset.New(0)})
 			require.NoError(t, err)
 			pod := &api.PodSandbox{Id: "sandbox", Uid: "pod"}
 			app := &api.Container{Id: "app", Name: "app", PodSandboxId: pod.Id, Env: []string{"DRA_CPUSET_a=0"}}
 			testCase.mutate(cdi, app)
 
-			oldCPU, oldPods := d.allocationState, d.podState
-			_, err = d.Synchronize(t.Context(), []*api.PodSandbox{pod}, []*api.Container{app})
-			require.Error(t, err)
-			require.Same(t, oldCPU, d.allocationState)
-			require.Same(t, oldPods, d.podState)
+			sidecar := &api.Container{Id: "sidecar", Name: "sidecar", PodSandboxId: pod.Id}
+			_, err = d.Synchronize(t.Context(), []*api.PodSandbox{pod}, []*api.Container{app, sidecar})
+			require.NoError(t, err)
 			require.Equal(t, "0", d.allocationState.GetPreparedCPUs().String())
+			require.True(t, d.allocationState.IsOwner("pod", "app", store.ClaimRequest{ClaimUID: "a"}))
+			for _, name := range []string{app.Name, sidecar.Name} {
+				state := d.podState.GetContainerState("pod", name)
+				require.NotNil(t, state, "container %q was not recovered", name)
+				require.False(t, state.HasExclusiveCPUAllocation(), "container %q must not be exclusive", name)
+			}
 		})
 	}
 }
@@ -159,11 +194,11 @@ func TestWarmSynchronizeSkipsUnknownAuthenticatedClaim(t *testing.T) {
 	_, err := d.Synchronize(t.Context(), nil, nil)
 	require.NoError(t, err)
 	cdi := newMockCdiMgrWithAllocations(map[types.UID]cpuset.CPUSet{"a": cpuset.New(0)})
-	cdi.devices[getCDIDeviceName("b")] = "DRA_CPUSET_b=1"
+	cdi.specs[getCDISpecKey("b")] = map[string]string{getCDISpecKey("b"): "DRA_CPUSET_b=1"}
 	d.cdiMgr = cdi
 	logger := testr.New(t)
-	require.NoError(t, d.allocationState.Reserve(logger, "a", map[string]cpuset.CPUSet{"": cpuset.New(0)}, false))
-	_, err = d.allocationState.Bind(logger, "pod", "app", map[types.UID]cpuset.CPUSet{"a": cpuset.New(0)})
+	require.NoError(t, d.allocationState.Reserve(logger, noop, store.ClaimIdentifier{UID: "a"}, fullClaimRequest(cpuset.New(0)), false))
+	_, err = d.allocationState.Bind(logger, noop, "pod", "app", map[store.ClaimRequest]cpuset.CPUSet{{ClaimUID: "a"}: cpuset.New(0)})
 	require.NoError(t, err)
 	pod := &api.PodSandbox{Id: "sandbox", Uid: "pod"}
 	app := &api.Container{Id: "app", Name: "app", PodSandboxId: pod.Id, Env: []string{"DRA_CPUSET_b=1"}}
@@ -198,15 +233,15 @@ func TestWarmSynchronizeDoesNotResurrectUnpreparedClaim(t *testing.T) {
 	_, err = d.Synchronize(t.Context(), []*api.PodSandbox{pod}, []*api.Container{ctr})
 	require.NoError(t, err)
 	require.True(t, d.allocationState.GetPreparedCPUs().IsEmpty())
-	require.False(t, d.allocationState.IsOwner(claim.UID, types.UID(pod.Uid), ctr.Name))
+	require.False(t, d.allocationState.IsOwner(types.UID(pod.Uid), ctr.Name, store.ClaimRequest{ClaimUID: claim.UID}))
 	// Even stale CDI cannot override an authoritative in-process release, and the
 	// stale claim must not block recovery of the other containers on the node.
-	d.cdiMgr.(*mockCdiMgr).devices[getCDIDeviceName("a")] = "DRA_CPUSET_a=0"
+	d.cdiMgr.(*mockCdiMgr).specs[getCDISpecKey("a")] = map[string]string{getCDISpecKey("a"): "DRA_CPUSET_a=0"}
 	other := &api.Container{Id: "other", Name: "other", PodSandboxId: pod.Id}
 	_, err = d.Synchronize(t.Context(), []*api.PodSandbox{pod}, []*api.Container{ctr, other})
 	require.NoError(t, err)
 	require.True(t, d.allocationState.GetPreparedCPUs().IsEmpty())
-	require.False(t, d.allocationState.IsOwner(claim.UID, types.UID(pod.Uid), ctr.Name))
+	require.False(t, d.allocationState.IsOwner(types.UID(pod.Uid), ctr.Name, store.ClaimRequest{ClaimUID: claim.UID}))
 	for _, name := range []string{"app", "other"} {
 		state := d.podState.GetContainerState("pod", name)
 		require.NotNil(t, state, "container %q was not recovered", name)
@@ -272,7 +307,7 @@ func TestSynchronizeSerializesPrepare(t *testing.T) {
 	cpus, found := d.allocationState.GetResourceClaimAllocation(claim.UID)
 	require.True(t, found)
 	require.Equal(t, "0", cpus.String())
-	require.Equal(t, "DRA_CPUSET_pending=0", cdi.devices[getCDIDeviceName(claim.UID)])
+	require.Equal(t, map[string]string{getCDISpecKey(claim.UID): "DRA_CPUSET_pending=0"}, cdi.specs[getCDISpecKey(claim.UID)])
 }
 
 func TestSynchronizeSerializesUnprepare(t *testing.T) {
@@ -318,7 +353,7 @@ func TestSynchronizeSerializesUnprepare(t *testing.T) {
 
 	_, found := d.allocationState.GetResourceClaimAllocation(claim.UID)
 	require.False(t, found)
-	require.NotContains(t, cdi.devices, getCDIDeviceName(claim.UID))
+	require.NotContains(t, cdi.specs, getCDISpecKey(claim.UID))
 }
 
 func TestSynchronizeSerializesCancelledPrepare(t *testing.T) {
@@ -393,16 +428,16 @@ func TestWarmSynchronizeIgnoresInvalidEnvFromNonOwner(t *testing.T) {
 			results, err := d.PrepareResourceClaims(t.Context(), []*resourceapi.ResourceClaim{claim})
 			require.NoError(t, err)
 			require.NoError(t, results[claim.UID].Err)
-			_, err = d.allocationState.Bind(testr.New(t), "real-pod", "app", map[types.UID]cpuset.CPUSet{claim.UID: cpuset.New(0)})
+			_, err = d.allocationState.Bind(testr.New(t), noop, "real-pod", "app", map[store.ClaimRequest]cpuset.CPUSet{{ClaimUID: claim.UID}: cpuset.New(0)})
 			require.NoError(t, err)
 			if missingCDI {
-				delete(d.cdiMgr.(*mockCdiMgr).devices, getCDIDeviceName(claim.UID))
+				delete(d.cdiMgr.(*mockCdiMgr).specs, getCDISpecKey(claim.UID))
 			}
 			pod := &api.PodSandbox{Id: "sandbox", Uid: "other-pod"}
 			updates, err := d.Synchronize(t.Context(), []*api.PodSandbox{pod}, []*api.Container{{Id: "other", Name: "app", PodSandboxId: pod.Id, Env: []string{"DRA_CPUSET_a=1"}}})
 			require.NoError(t, err, "an untrusted env must not break node-wide recovery")
 			require.Equal(t, "0", d.allocationState.GetPreparedCPUs().String())
-			require.True(t, d.allocationState.IsOwner(claim.UID, "real-pod", "app"))
+			require.True(t, d.allocationState.IsOwner("real-pod", "app", store.ClaimRequest{ClaimUID: claim.UID}))
 			require.Len(t, updates, 1)
 			require.Equal(t, "1-3", updates[0].Linux.Resources.Cpu.Cpus)
 		})

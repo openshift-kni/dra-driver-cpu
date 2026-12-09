@@ -130,6 +130,22 @@ on - is configured through other Helm values, not through this file.
   of the kubelet's `kubeReserved` and `systemReserved` settings, so that the kubelet
   subtracts the right number of CPUs from `Node.Status.Allocatable`.
 
+`sharedOnlyCPUs` (string)
+
+- CPUs kept for the containers without a claim, given as a cpuset, e.g. `"0-1"`. The driver
+  excludes them from the `ResourceSlice` and never allocates them to claims, so the
+  containers without a claim always have at least these CPUs (plus any unallocated CPUs
+  from the `ResourceSlice`) and exclusive claims cannot exhaust the shared pool.
+- `sharedOnlyCPUs` may overlap `reservedCPUs`. Containers without a claim then run on the
+  overlapping CPUs.
+- All the CPUs must be online, otherwise the driver refuses to start.
+- Changing `sharedOnlyCPUs` is recommended on a drained node. The driver refuses to start
+  when a claim it restores holds a CPU that became shared-only.
+- The driver does not check `Node.Status.Allocatable`. With
+  `publishNodeAllocatableResourceMapping: true`, the scheduler counts claimed CPUs against
+  node allocatable `cpu`; without it, size claims so that claimed CPUs plus the requests of
+  the other containers fit the node.
+
 `hostnameOverride` (string, deprecated)
 
 - The Helm chart refuses it.
@@ -152,6 +168,11 @@ on - is configured through other Helm values, not through this file.
   and kubelet account claimed CPUs as node allocatable `cpu`.
 - Requires the `DRANodeAllocatableResources` feature gate (alpha, 1.37+). See
   [Workload Configuration Requirements](workload-requirements.md).
+- Also allows multiple containers in the same pod to share a CPU `ResourceClaim` or request
+  (cross-pod sharing remains rejected). If you later disable this option (`true` to `false`),
+  containers already bound to a shared claim keep running and can restart, while new containers
+  trying to join an already-bound request are rejected. See
+  [Sharing resource claims](feature-support.md#sharing-resource-claims).
 
 `forceImmediateSharedCPUReclaim` (bool, default: unset)
 
@@ -177,6 +198,21 @@ If the update fails, it is logged and the claim is still reported as released: t
 containers keep their current cpuset until their next lifecycle event, exactly as without
 this option. Unprepare does not fail on it, because by then the CPUs are already back in
 the pool and a retry would only re-release a claim that is already gone.
+
+`checkpointDir` (string, default: `/run/dra-driver-cpu`)
+
+- Directory used to store driver checkpoint state.
+- Must be non-empty, absolute, and writable.
+- Since driver state persistence across node restarts is not guaranteed,
+  it is recommended to store the checkpoint on a tmpfs volume (e.g. under `/run`).
+- In addition to the persistence recommendations, storing the checkpoint on a
+  tmpfs volume is also recommended for best performances.
+- Checkpoints record the kernel boot ID.
+  The driver loads the checkpoint on startup and ignores checkpoints from a different boot.
+  A checkpoint that cannot be loaded (corrupted, different node or CPU topology) makes the driver fail to start.
+- The driver requires a readable, valid `/proc/sys/kernel/random/boot_id` and
+  fails to start if it is unavailable or invalid. You may use the environment
+  variable `HOST_ROOT` to override the path.
 
 #### Example
 
