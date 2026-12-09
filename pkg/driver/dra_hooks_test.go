@@ -19,7 +19,9 @@ package driver
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -41,8 +43,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/dynamic-resource-allocation/deviceattribute"
 	"k8s.io/dynamic-resource-allocation/kubeletplugin"
+	"k8s.io/dynamic-resource-allocation/resourceclaim"
 	"k8s.io/dynamic-resource-allocation/resourceslice"
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 	"k8s.io/utils/cpuset"
@@ -53,6 +57,12 @@ const (
 	testNodeName   = "test-node"
 	testDriverName = "dra-driver-cpu.k8s.io"
 )
+
+func fullClaimRequest(cpus cpuset.CPUSet) map[string]cpuset.CPUSet {
+	return map[string]cpuset.CPUSet{
+		"": cpus,
+	}
+}
 
 // testSysFS enables full isolation and full mocking from the host filesystem.
 // It is not strictly speaking needed by the current tests, but it is added for better hygiene.
@@ -98,7 +108,7 @@ func (m *mockKubeletPlugin) RegistrationStatus() *registerapi.RegistrationStatus
 func (m *mockKubeletPlugin) Stop() {}
 
 type mockCdiMgr struct {
-	devices      map[string]string
+	specs        map[string]map[string]string
 	addError     error
 	refreshError error
 	getError     error
@@ -108,23 +118,39 @@ type mockCdiMgr struct {
 
 func newMockCdiMgr() *mockCdiMgr {
 	return &mockCdiMgr{
-		devices: make(map[string]string),
+		specs: make(map[string]map[string]string),
 	}
 }
 
 func newMockCdiMgrWithAllocations(allocations map[types.UID]cpuset.CPUSet) *mockCdiMgr {
 	mgr := newMockCdiMgr()
 	for uid, cpus := range allocations {
-		mgr.devices[getCDIDeviceName(uid)] = fmt.Sprintf("%s_%s=%s", cdiEnvVarPrefix, uid, cpus.String())
+		specKey := getCDISpecKey(uid)
+		mgr.specs[specKey] = map[string]string{
+			getCDIDeviceName(store.ClaimRequest{ClaimUID: uid}): fmt.Sprintf("%s_%s=%s", cdiEnvVarPrefix, uid, cpus.String()),
+		}
 	}
 	return mgr
 }
 
-func (m *mockCdiMgr) AddDevice(_ logr.Logger, deviceName, envVar string) error {
+func newMockCdiMgrWithRequestAllocations(allocations map[types.UID]map[string]cpuset.CPUSet) *mockCdiMgr {
+	mgr := newMockCdiMgr()
+	for uid, requests := range allocations {
+		deviceEnvs := make(map[string]string, len(requests))
+		for req, cpus := range requests {
+			claimReq := store.ClaimRequest{ClaimUID: uid, Request: req}
+			deviceEnvs[getCDIDeviceName(claimReq)] = getDRAEnvVar(claimReq, cpus)
+		}
+		mgr.specs[getCDISpecKey(uid)] = deviceEnvs
+	}
+	return mgr
+}
+
+func (m *mockCdiMgr) AddDevice(_ logr.Logger, specKey string, deviceEnvs map[string]string) error {
 	if m.addError != nil {
 		return m.addError
 	}
-	m.devices[deviceName] = envVar
+	m.specs[specKey] = maps.Clone(deviceEnvs)
 	return nil
 }
 
@@ -133,22 +159,26 @@ func (m *mockCdiMgr) Refresh() error {
 	return m.refreshError
 }
 
-func (m *mockCdiMgr) GetDeviceEnv(deviceName string) ([]string, error) {
+func (m *mockCdiMgr) GetDeviceEnv(specKey string) ([]string, error) {
 	if m.getError != nil {
 		return nil, m.getError
 	}
-	env, ok := m.devices[deviceName]
+	deviceEnvs, ok := m.specs[specKey]
 	if !ok {
-		return nil, fmt.Errorf("device %q not found", deviceName)
+		return nil, fmt.Errorf("spec %q not found", specKey)
 	}
-	return []string{env}, nil
+	envs := make([]string, 0, len(deviceEnvs))
+	for _, devName := range slices.Sorted(maps.Keys(deviceEnvs)) {
+		envs = append(envs, deviceEnvs[devName])
+	}
+	return envs, nil
 }
 
-func (m *mockCdiMgr) RemoveDevice(_ logr.Logger, deviceName string) error {
+func (m *mockCdiMgr) RemoveDevice(_ logr.Logger, specKey string) error {
 	if m.removeError != nil {
 		return m.removeError
 	}
-	delete(m.devices, deviceName)
+	delete(m.specs, specKey)
 	return nil
 }
 
@@ -369,6 +399,16 @@ func TestPublishResources(t *testing.T) {
 			expectedDevices:            0,
 			expectedDevicesPerNUMANode: map[int]int{},
 		},
+		{
+			name:                       "shared-only cpus are not published",
+			config:                     Config{SharedOnlyCPUs: cpuset.New(1)},
+			cpuInfos:                   mockCPUInfos_SingleSocket_4CPUS_HT,
+			reservedCPUs:               cpuset.New(0),
+			expectPublish:              true,
+			expectedNumSlices:          1,
+			expectedDevices:            len(mockCPUInfos_SingleSocket_4CPUS_HT) - 2,
+			expectedDevicesPerNUMANode: map[int]int{0: 2},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -382,9 +422,11 @@ func TestPublishResources(t *testing.T) {
 				SysFS: testSysFS(tc.cpuInfos),
 			}
 			conf := Config{
+				CheckpointDir:   t.TempDir(),
 				DriverName:      testDriverName,
 				NodeName:        testNodeName,
 				ReservedCPUs:    tc.reservedCPUs,
+				SharedOnlyCPUs:  tc.config.SharedOnlyCPUs,
 				ExposePCIeRoots: tc.config.ExposePCIeRoots,
 			}
 			cp, err := New(testr.New(t), prov, &conf)
@@ -469,12 +511,13 @@ func TestPublishResources(t *testing.T) {
 					cpuIDToDeviceName[cpuID] = device.Name
 				}
 			}
+			unpublishedCPUs := tc.reservedCPUs.Union(tc.config.SharedOnlyCPUs)
 			for _, info := range tc.cpuInfos {
 				if info.SiblingCPUID == -1 || info.CpuID > info.SiblingCPUID {
 					continue
 				}
 
-				if tc.reservedCPUs.Contains(info.CpuID) || tc.reservedCPUs.Contains(info.SiblingCPUID) {
+				if unpublishedCPUs.Contains(info.CpuID) || unpublishedCPUs.Contains(info.SiblingCPUID) {
 					continue
 				}
 
@@ -520,6 +563,7 @@ func TestPublishResourcesGroupedModeInitializesLookupMaps(t *testing.T) {
 				SysFS: testSysFS(mockCPUInfos_DualSocket_4CPUsPerSocket_HT),
 			}
 			conf := Config{
+				CheckpointDir:    t.TempDir(),
 				DriverName:       testDriverName,
 				NodeName:         testNodeName,
 				CPUDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
@@ -582,6 +626,7 @@ func TestPrepareResourceClaimsSucceedsBeforePublishResources(t *testing.T) {
 				SysFS: testSysFS(mockCPUInfos_DualSocket_4CPUsPerSocket_HT),
 			}
 			conf := Config{
+				CheckpointDir:    t.TempDir(),
 				DriverName:       testDriverName,
 				NodeName:         testNodeName,
 				CPUDeviceMode:    tc.cpuDeviceMode,
@@ -599,7 +644,7 @@ func TestPrepareResourceClaimsSucceedsBeforePublishResources(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, preparedClaims[claimUID].Err)
 			require.NotEmpty(t, preparedClaims[claimUID].Devices)
-			require.Len(t, mockCdiMgr.devices, 1)
+			require.Len(t, mockCdiMgr.specs, 1)
 
 			_, ok := driver.allocationState.GetResourceClaimAllocation(claimUID)
 			require.True(t, ok)
@@ -617,8 +662,9 @@ func TestPrepareResourceClaims(t *testing.T) {
 			SysFS: testSysFS(mockCPUInfos_DualSocket_4CPUsPerSocket_HT),
 		}
 		conf := Config{
-			DriverName: testDriverName,
-			NodeName:   testNodeName,
+			CheckpointDir: t.TempDir(),
+			DriverName:    testDriverName,
+			NodeName:      testNodeName,
 		}
 		cp, err := New(testr.New(t), prov, &conf)
 		require.NoError(t, err)
@@ -626,8 +672,10 @@ func TestPrepareResourceClaims(t *testing.T) {
 	}
 
 	claimUID := types.UID("claim-1")
-	cdiDeviceName := getCDIDeviceName(claimUID)
-	cdiQualifiedName := cdiparser.QualifiedName(cdiVendor, cdiClass, cdiDeviceName)
+	cdiDeviceName := "claim-claim-1"
+	cdiQualifiedName := "dra.k8s.io/cpu=claim-claim-1"
+	reqAQualifiedName := "dra.k8s.io/cpu=claim-claim-1_req-a"
+	reqBQualifiedName := "dra.k8s.io/cpu=claim-claim-1_req-b"
 
 	testCases := []struct {
 		name                    string
@@ -636,9 +684,8 @@ func TestPrepareResourceClaims(t *testing.T) {
 		mockCdiAddError         error
 		expectedResultsCount    int
 		expectedError           bool
-		expectedCdiDevicesCount int
-		expectedCdiDevice       string
-		expectedCdiEnvVar       string
+		expectedCdiDevices      map[string]string
+		expectedRequestCPUs     map[string]cpuset.CPUSet
 		expectedPreparedDevices []kubeletplugin.Device
 	}{
 		{
@@ -659,15 +706,52 @@ func TestPrepareResourceClaims(t *testing.T) {
 					},
 				},
 			},
-			expectedResultsCount:    1,
-			expectedCdiDevicesCount: 1,
-			expectedCdiDevice:       cdiDeviceName,
-			expectedCdiEnvVar:       fmt.Sprintf("%s_%s=%s", cdiEnvVarPrefix, claimUID, "0-1"),
+			expectedResultsCount: 1,
+			expectedCdiDevices: map[string]string{
+				cdiDeviceName: "DRA_CPUSET_claim-1=0-1",
+			},
 			expectedPreparedDevices: []kubeletplugin.Device{
 				{PoolName: testNodeName, DeviceName: "cpudev000", CDIDeviceIDs: []string{cdiQualifiedName},
 					Metadata: metadataFromCPUInfo(cpuinfo.CPUInfo{CpuID: 0, CoreID: 0, SocketID: 0, NUMANodeID: 0, CoreType: cpuinfo.CoreTypePerformance}, true)},
 				{PoolName: testNodeName, DeviceName: "cpudev002", CDIDeviceIDs: []string{cdiQualifiedName},
 					Metadata: metadataFromCPUInfo(cpuinfo.CPUInfo{CpuID: 1, CoreID: 1, SocketID: 0, NUMANodeID: 0, CoreType: cpuinfo.CoreTypePerformance}, true)},
+			},
+		},
+		{
+			name:        "multi-request claim with FirstAvailable subrequest",
+			setupDriver: baseCPUDriver,
+			claims: []*resourceapi.ResourceClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{UID: claimUID, Name: "my-claim"},
+					Status: resourceapi.ResourceClaimStatus{
+						Allocation: &resourceapi.AllocationResult{
+							Devices: resourceapi.DeviceAllocationResult{
+								Results: []resourceapi.DeviceRequestAllocationResult{
+									{Driver: testDriverName, Pool: testNodeName, Device: "cpudev000", Request: "req-a"},
+									{Driver: testDriverName, Pool: testNodeName, Device: "cpudev002", Request: "req-a"},
+									{Driver: testDriverName, Pool: testNodeName, Device: "cpudev001", Request: "req-b/sub-1"},
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedResultsCount: 1,
+			expectedCdiDevices: map[string]string{
+				"claim-claim-1_req-a": "DRA_CPUSET_claim-1_req-a=0-1",
+				"claim-claim-1_req-b": "DRA_CPUSET_claim-1_req-b=2",
+			},
+			expectedRequestCPUs: map[string]cpuset.CPUSet{
+				"req-a": cpuset.New(0, 1),
+				"req-b": cpuset.New(2),
+			},
+			expectedPreparedDevices: []kubeletplugin.Device{
+				{PoolName: testNodeName, DeviceName: "cpudev000", Requests: []string{"req-a"}, CDIDeviceIDs: []string{reqAQualifiedName},
+					Metadata: metadataFromCPUInfo(cpuinfo.CPUInfo{CpuID: 0, CoreID: 0, SocketID: 0, NUMANodeID: 0, CoreType: cpuinfo.CoreTypePerformance}, true)},
+				{PoolName: testNodeName, DeviceName: "cpudev002", Requests: []string{"req-a"}, CDIDeviceIDs: []string{reqAQualifiedName},
+					Metadata: metadataFromCPUInfo(cpuinfo.CPUInfo{CpuID: 1, CoreID: 1, SocketID: 0, NUMANodeID: 0, CoreType: cpuinfo.CoreTypePerformance}, true)},
+				{PoolName: testNodeName, DeviceName: "cpudev001", Requests: []string{"req-b/sub-1"}, CDIDeviceIDs: []string{reqBQualifiedName},
+					Metadata: metadataFromCPUInfo(cpuinfo.CPUInfo{CpuID: 2, CoreID: 0, SocketID: 0, NUMANodeID: 0, CoreType: cpuinfo.CoreTypePerformance}, true)},
 			},
 		},
 		{
@@ -703,7 +787,6 @@ func TestPrepareResourceClaims(t *testing.T) {
 				},
 			},
 			expectedResultsCount:    1,
-			expectedCdiDevicesCount: 0,
 			expectedPreparedDevices: nil,
 		},
 		{
@@ -765,10 +848,10 @@ func TestPrepareResourceClaims(t *testing.T) {
 					},
 				},
 			},
-			expectedResultsCount:    1,
-			expectedCdiDevicesCount: 1,
-			expectedCdiDevice:       cdiDeviceName,
-			expectedCdiEnvVar:       fmt.Sprintf("%s_%s=%s", cdiEnvVarPrefix, claimUID, "0"),
+			expectedResultsCount: 1,
+			expectedCdiDevices: map[string]string{
+				cdiDeviceName: "DRA_CPUSET_claim-1=0",
+			},
 			expectedPreparedDevices: []kubeletplugin.Device{
 				{PoolName: testNodeName, DeviceName: "cpudev000", CDIDeviceIDs: []string{cdiQualifiedName},
 					Metadata: metadataFromCPUInfo(cpuinfo.CPUInfo{CpuID: 0, CoreID: 0, SocketID: 0, NUMANodeID: 0, CoreType: cpuinfo.CoreTypePerformance}, true)},
@@ -779,7 +862,7 @@ func TestPrepareResourceClaims(t *testing.T) {
 			setupDriver: func(t *testing.T) *CPUDriver {
 				t.Helper()
 				d := baseCPUDriver(t)
-				require.NoError(t, d.allocationState.Reserve(testr.New(t), "claim0", map[string]cpuset.CPUSet{"": cpuset.New(0)}, false))
+				require.NoError(t, d.allocationState.Reserve(testr.New(t), noop, store.ClaimIdentifier{UID: "claim0"}, fullClaimRequest(cpuset.New(0)), false))
 				return d
 			},
 			claims: []*resourceapi.ResourceClaim{
@@ -828,11 +911,16 @@ func TestPrepareResourceClaims(t *testing.T) {
 				}
 			}
 
-			require.Len(t, mockCdiMgr.devices, tc.expectedCdiDevicesCount)
-			if tc.expectedCdiDevice != "" {
-				envVar, ok := mockCdiMgr.devices[tc.expectedCdiDevice]
-				require.True(t, ok, "expected CDI device not found")
-				require.Equal(t, tc.expectedCdiEnvVar, envVar)
+			if len(tc.expectedCdiDevices) == 0 {
+				require.Empty(t, mockCdiMgr.specs)
+			} else {
+				require.Len(t, mockCdiMgr.specs, 1)
+				require.Equal(t, tc.expectedCdiDevices, mockCdiMgr.specs[getCDISpecKey(tc.claims[0].UID)])
+			}
+			if tc.expectedRequestCPUs != nil {
+				gotRequests, ok := driver.allocationState.GetResourceClaimRequests(tc.claims[0].UID)
+				require.True(t, ok)
+				require.Equal(t, tc.expectedRequestCPUs, gotRequests)
 			}
 		})
 	}
@@ -848,8 +936,9 @@ func TestPrepareResourceClaimsRejectsExhaustingSharedPool(t *testing.T) {
 			SysFS:   testSysFS(mockCPUInfos_SingleSocket_4CPUS_HT),
 		}
 		conf := Config{
-			DriverName: testDriverName,
-			NodeName:   testNodeName,
+			CheckpointDir: t.TempDir(),
+			DriverName:    testDriverName,
+			NodeName:      testNodeName,
 		}
 		if grouped {
 			conf.CPUDeviceMode = devattr.CPU_DEVICE_MODE_GROUPED
@@ -910,6 +999,159 @@ func TestPrepareResourceClaimsRejectsExhaustingSharedPool(t *testing.T) {
 	}
 }
 
+func TestSharedOnlyCPUs(t *testing.T) {
+	logger := testr.New(t)
+	allCPUs := cpuset.New(0, 1, 2, 3)
+	reserved := cpuset.New(0)
+	claimUID := types.UID("claim-full")
+	socketClaim := func(count int) *resourceapi.ResourceClaim {
+		return testClaim(claimUID, testDriverName, testNodeName, map[string]int64{"cpudevsocket000": int64(count)})
+	}
+	opaqueClaim := func(device string, cpus cpuset.CPUSet) *resourceapi.ResourceClaim {
+		return testClaimWithOpaqueConfig(claimUID, testDriverName, testNodeName, map[string]int64{device: int64(cpus.Size())}, cpus.String())
+	}
+	machineClaim := func(cpus cpuset.CPUSet) *resourceapi.ResourceClaim {
+		return opaqueClaim(devattr.CPUDeviceMachineGrouped, cpus)
+	}
+
+	tests := []struct {
+		name       string
+		reserved   cpuset.CPUSet
+		sharedOnly cpuset.CPUSet
+		groupBy    string
+		external   bool                       // machine grouping always uses the external allocator
+		claim      *resourceapi.ResourceClaim // nil: only New is checked
+		wantNewErr string
+		wantErr    string
+		wantShared cpuset.CPUSet
+	}{
+		{
+			name:       "unset: rejects a claim for every allocatable CPU while shared containers exist",
+			reserved:   reserved,
+			groupBy:    devattr.GROUP_BY_SOCKET,
+			claim:      socketClaim(3),
+			wantErr:    "would exhaust the shared CPU pool",
+			wantShared: cpuset.New(1, 2, 3),
+		},
+		{
+			name:       "overlapping reservedCPUs: allows a claim for every allocatable CPU",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(0),
+			groupBy:    devattr.GROUP_BY_SOCKET,
+			claim:      socketClaim(3),
+			wantShared: cpuset.New(0),
+		},
+		{
+			name:       "disjoint from reservedCPUs: allows a claim for every allocatable CPU",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(1),
+			groupBy:    devattr.GROUP_BY_SOCKET,
+			claim:      socketClaim(2),
+			wantShared: cpuset.New(1),
+		},
+		// Machine grouping prepares from the inventory rather than from the store.
+		{
+			name:       "unset, machine: rejects a claim for every allocatable CPU while shared containers exist",
+			reserved:   reserved,
+			groupBy:    devattr.GROUP_BY_MACHINE,
+			claim:      machineClaim(cpuset.New(1, 2, 3)),
+			wantErr:    "would exhaust the shared CPU pool",
+			wantShared: cpuset.New(1, 2, 3),
+		},
+		{
+			name:       "disjoint from reservedCPUs, machine: allows a claim for every allocatable CPU",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(1),
+			groupBy:    devattr.GROUP_BY_MACHINE,
+			claim:      machineClaim(cpuset.New(2, 3)),
+			wantShared: cpuset.New(1),
+		},
+		{
+			name:       "machine: rejects an opaque cpuset that includes a shared-only CPU",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(1),
+			groupBy:    devattr.GROUP_BY_MACHINE,
+			claim:      machineClaim(cpuset.New(1, 2)),
+			wantErr:    "contain shared-only cores",
+			wantShared: cpuset.New(1, 2, 3),
+		},
+		{
+			name:       "socket, external: rejects an opaque cpuset that includes a shared-only CPU",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(1),
+			groupBy:    devattr.GROUP_BY_SOCKET,
+			external:   true,
+			claim:      opaqueClaim("cpudevsocket000", cpuset.New(1, 2)),
+			wantErr:    "contain shared-only cores",
+			wantShared: cpuset.New(1, 2, 3),
+		},
+		{
+			name:       "numa, external: rejects an opaque cpuset that includes a shared-only CPU",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(1),
+			groupBy:    devattr.GROUP_BY_NUMA_NODE,
+			external:   true,
+			claim:      opaqueClaim("cpudevnuma000", cpuset.New(1, 2)),
+			wantErr:    "contain shared-only cores",
+			wantShared: cpuset.New(1, 2, 3),
+		},
+		{
+			name:       "New rejects shared-only CPUs that are not online",
+			reserved:   reserved,
+			sharedOnly: cpuset.New(1, 9),
+			groupBy:    devattr.GROUP_BY_SOCKET,
+			wantNewErr: "not all online",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := Providers{
+				CPUInfo: &cpuinfo.MockCPUInfoProvider{CPUInfos: mockCPUInfos_SingleSocket_4CPUS_HT},
+				SysFS:   testSysFS(mockCPUInfos_SingleSocket_4CPUS_HT),
+			}
+			allocator := cpuallocator.ModeCPUManager
+			if tc.external || tc.groupBy == devattr.GROUP_BY_MACHINE {
+				allocator = cpuallocator.ModeExternal
+			}
+			conf := Config{
+				CheckpointDir:    t.TempDir(),
+				DriverName:       testDriverName,
+				NodeName:         testNodeName,
+				ReservedCPUs:     tc.reserved,
+				SharedOnlyCPUs:   tc.sharedOnly,
+				CPUDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
+				CPUDeviceGroupBy: tc.groupBy,
+				Allocator:        allocator,
+			}
+			driver, err := New(logger, prov, &conf)
+			if tc.wantNewErr != "" {
+				require.ErrorContains(t, err, tc.wantNewErr)
+				return
+			}
+			require.NoError(t, err)
+			driver.cdiMgr = newMockCdiMgr()
+			driver.podState.SetContainerState("shared-pod", store.NewContainerState("shared-ctr", "shared-uid"))
+			driver.hasSynchronized = true
+
+			prepared, err := driver.PrepareResourceClaims(context.Background(), []*resourceapi.ResourceClaim{tc.claim})
+			require.NoError(t, err)
+			allocated, ok := driver.allocationState.GetResourceClaimAllocation(claimUID)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, prepared[claimUID].Err, tc.wantErr)
+				require.False(t, ok)
+			} else {
+				allocatable := allCPUs.Difference(tc.reserved).Difference(tc.sharedOnly)
+				require.NoError(t, prepared[claimUID].Err)
+				require.True(t, ok)
+				require.True(t, allocated.Equals(allocatable), "claim must receive only allocatable CPUs: got %s", allocated)
+				require.True(t, driver.allocationState.GetAvailableCPUs().IsEmpty())
+			}
+			require.True(t, driver.allocationState.GetSharedCPUs().Equals(tc.wantShared), "shared cpus: got %s", driver.allocationState.GetSharedCPUs())
+		})
+	}
+}
+
 func TestPrepareResourceClaimsRejectAdminAccess(t *testing.T) {
 	baseCPUDriver := func(t *testing.T) *CPUDriver {
 		t.Helper()
@@ -920,8 +1162,9 @@ func TestPrepareResourceClaimsRejectAdminAccess(t *testing.T) {
 			SysFS: testSysFS(mockCPUInfos_DualSocket_4CPUsPerSocket_HT),
 		}
 		conf := Config{
-			DriverName: testDriverName,
-			NodeName:   testNodeName,
+			CheckpointDir: t.TempDir(),
+			DriverName:    testDriverName,
+			NodeName:      testNodeName,
 		}
 		cp, err := New(testr.New(t), prov, &conf)
 		require.NoError(t, err)
@@ -929,7 +1172,7 @@ func TestPrepareResourceClaimsRejectAdminAccess(t *testing.T) {
 	}
 
 	claimUID := types.UID("claim-1")
-	cdiDeviceName := getCDIDeviceName(claimUID)
+	cdiDeviceName := getCDIDeviceName(store.ClaimRequest{ClaimUID: claimUID})
 	cdiQualifiedName := cdiparser.QualifiedName(cdiVendor, cdiClass, cdiDeviceName)
 
 	testCases := []struct {
@@ -1025,7 +1268,7 @@ func TestPrepareResourceClaimsRejectAdminAccess(t *testing.T) {
 			if tc.expectedError != "" {
 				require.ErrorContains(t, prep.Err, tc.expectedError)
 				require.Empty(t, prep.Devices)
-				require.Empty(t, mockCdiMgr.devices)
+				require.Empty(t, mockCdiMgr.specs)
 				_, allocated := driver.allocationState.GetResourceClaimAllocation(claimUID)
 				require.False(t, allocated, "rejected claim must not be recorded")
 			} else {
@@ -1057,12 +1300,13 @@ func TestPrepareResourceClaimsDoesNotCommitAllocationWhenCDIFails(t *testing.T) 
 					},
 				},
 			},
-			allocationState: store.NewAllocationState(topo, cpuset.New()),
+			allocationState: store.NewAllocationState(topo, store.AllocationStateConfig{NodeName: testNodeName}),
+			checkpointMgr:   noop,
 			podState:        store.NewPodState(),
 			metrics:         cpumetrics.Noop(),
 		}
 		if withExistingAllocation {
-			require.NoError(t, driver.allocationState.Reserve(logger, claimUID, map[string]cpuset.CPUSet{"": existingCPUs}, false))
+			require.NoError(t, driver.allocationState.Reserve(logger, noop, store.ClaimIdentifier{UID: claimUID}, fullClaimRequest(existingCPUs), false))
 		}
 		return driver
 	}
@@ -1084,13 +1328,14 @@ func TestPrepareResourceClaimsDoesNotCommitAllocationWhenCDIFails(t *testing.T) 
 					NameToNUMANodeID: map[string]int{},
 				},
 			},
-			allocationState: store.NewAllocationState(topo, cpuset.New()),
+			allocationState: store.NewAllocationState(topo, store.AllocationStateConfig{NodeName: testNodeName}),
+			checkpointMgr:   noop,
 			podState:        store.NewPodState(),
 			metrics:         cpumetrics.Noop(),
-			cpuAllocator:    cpuallocator.NewCPUManager(testDriverName, topo),
+			cpuAllocator:    cpuallocator.NewCPUManager(testDriverName, cpuinfo.DisambiguateTopology(logger, topo)),
 		}
 		if withExistingAllocation {
-			require.NoError(t, driver.allocationState.Reserve(logger, claimUID, map[string]cpuset.CPUSet{"": existingCPUs}, false))
+			require.NoError(t, driver.allocationState.Reserve(logger, noop, store.ClaimIdentifier{UID: claimUID}, fullClaimRequest(existingCPUs), false))
 		}
 		return driver
 	}
@@ -1165,7 +1410,7 @@ func TestPrepareResourceClaimsDoesNotCommitAllocationWhenCDIFails(t *testing.T) 
 			require.NoError(t, err)
 			require.Error(t, preparedClaims[claimUID].Err)
 			require.Empty(t, preparedClaims[claimUID].Devices)
-			require.Empty(t, mockCdiMgr.devices)
+			require.Empty(t, mockCdiMgr.specs)
 
 			gotCPUs, ok := tc.driver.allocationState.GetResourceClaimAllocation(claimUID)
 			require.Equal(t, tc.expectExistingAllocation, ok)
@@ -1191,6 +1436,7 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 			allocator = cpuallocator.ModeExternal
 		}
 		conf := Config{
+			CheckpointDir:    t.TempDir(),
 			DriverName:       testDriverName,
 			NodeName:         testNodeName,
 			CPUDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
@@ -1201,14 +1447,12 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 		driver, err := New(testr.New(t), prov, &conf)
 		require.NoError(t, err)
 		for claimUID, cpus := range initialAllocations {
-			require.NoError(t, driver.allocationState.Reserve(testr.New(t), claimUID, map[string]cpuset.CPUSet{"": cpus}, false))
+			require.NoError(t, driver.allocationState.Reserve(testr.New(t), noop, store.ClaimIdentifier{UID: claimUID}, fullClaimRequest(cpus), false))
 		}
 		return driver
 	}
 
 	claimUID := types.UID("claim-1")
-	cdiDeviceName := getCDIDeviceName(claimUID)
-	cdiQualifiedName := cdiparser.QualifiedName(cdiVendor, cdiClass, cdiDeviceName)
 
 	testCases := []struct {
 		name                    string
@@ -1312,6 +1556,7 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 						Pool:             testNodeName,
 						Device:           "cpudevsocket000",
 						Request:          "req-0",
+						ShareID:          new(types.UID("share-socket-0")),
 						ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)},
 					},
 					{
@@ -1319,6 +1564,7 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 						Pool:             testNodeName,
 						Device:           "cpudevsocket000",
 						Request:          "req-1",
+						ShareID:          new(types.UID("share-socket-1")),
 						ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)},
 					},
 				}),
@@ -1337,6 +1583,7 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 						Pool:             testNodeName,
 						Device:           "cpudevnuma000",
 						Request:          "req-0",
+						ShareID:          new(types.UID("share-numa-0")),
 						ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)},
 					},
 					{
@@ -1344,6 +1591,7 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 						Pool:             testNodeName,
 						Device:           "cpudevnuma000",
 						Request:          "req-1",
+						ShareID:          new(types.UID("share-numa-1")),
 						ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)},
 					},
 				}),
@@ -1493,6 +1741,7 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 
 					// Build expected devices based on the claim request
 					expectedPreparedDevices := []kubeletplugin.Device{}
+					expectedRequests := sets.New[string]()
 					if tc.expectedCPUSet.Size() != 0 || tc.expectedError {
 						smtEnabled := driver.topology.CPUTopology.SMTEnabled
 						for _, res := range tc.claims[0].Status.Allocation.Devices.Results {
@@ -1500,9 +1749,13 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 							if q, ok := devattr.LookupConsumedCapacity(res.ConsumedCapacity, testDriverName); ok {
 								allocatedCPUs = q.Value()
 							}
+							reqName := resourceclaim.BaseRequestRef(res.Request)
+							expectedRequests.Insert(reqName)
+							cdiQualifiedName := cdiparser.QualifiedName(cdiVendor, cdiClass, getCDIDeviceName(store.ClaimRequest{ClaimUID: claimUID, Request: reqName}))
 							expectedPreparedDevices = append(expectedPreparedDevices, kubeletplugin.Device{
 								PoolName:     res.Pool,
 								DeviceName:   res.Device,
+								ShareID:      res.ShareID,
 								CDIDeviceIDs: []string{cdiQualifiedName},
 								Requests:     []string{res.Request},
 								Metadata:     expectedGroupMetadata(tc.groupBy, tc.cpuInfos, tc.reservedCPUs, res.Device, smtEnabled, allocatedCPUs, tc.exposeExtAttrs),
@@ -1514,31 +1767,36 @@ func TestPrepareResourceClaimsGroupedMode(t *testing.T) {
 						t.Fatalf("prepared devices differ (-want +got):\n%s", diff)
 					}
 
-					envVar := mockCdiMgr.devices[cdiDeviceName]
-					parts := strings.SplitN(envVar, "=", 2)
-					// if expectedCPUSet is empty, parts[1] can be empty
 					if tc.expectedCPUSet.Size() > 0 {
-						require.Len(t, parts, 2, "CDI env var format error")
-					} else {
-						require.True(t, len(parts) == 2 || len(parts) == 1, "CDI env var format error")
-					}
+						require.Len(t, mockCdiMgr.specs, 1, "Expected 1 CDI spec to be created")
+						specDevices := mockCdiMgr.specs[getCDISpecKey(claimUID)]
+						require.Len(t, specDevices, expectedRequests.Len(), "Expected one CDI device per request")
 
-					actualCPUSet := cpuset.New()
-					if len(parts) == 2 && parts[1] != "" {
-						var err error
-						actualCPUSet, err = cpuset.Parse(parts[1])
-						require.NoError(t, err, "Failed to parse actual CPUSet from env var")
-					}
-					require.True(t, actualCPUSet.Equals(tc.expectedCPUSet), "Expected CPUSet %s, but got %s for test case %s", tc.expectedCPUSet.String(), actualCPUSet.String(), tc.name)
-					if tc.expectedCPUSet.Size() > 0 {
-						require.Equal(t, 1, len(mockCdiMgr.devices), "Expected 1 CDI device to be created")
+						storedRequests, ok := driver.allocationState.GetResourceClaimRequests(claimUID)
+						require.True(t, ok)
+						require.Len(t, storedRequests, expectedRequests.Len())
+
+						actualCPUSet := cpuset.New()
+						for req := range expectedRequests {
+							envVar, ok := specDevices[getCDIDeviceName(store.ClaimRequest{ClaimUID: claimUID, Request: req})]
+							require.True(t, ok, "missing CDI device for request %q", req)
+							parts := strings.SplitN(envVar, "=", 2)
+							require.Len(t, parts, 2, "CDI env var format error")
+							reqCPUs, err := cpuset.Parse(parts[1])
+							require.NoError(t, err, "Failed to parse actual CPUSet from env var")
+							require.Equal(t, fmt.Sprintf("%s_%s_%s=%s", cdiEnvVarPrefix, claimUID, req, reqCPUs), envVar)
+							require.True(t, storedRequests[req].Equals(reqCPUs), "stored CPUs for request %q: got %s, want %s", req, storedRequests[req], reqCPUs)
+							require.True(t, actualCPUSet.Intersection(reqCPUs).IsEmpty(), "overlapping CPUs across requests")
+							actualCPUSet = actualCPUSet.Union(reqCPUs)
+						}
+						require.True(t, actualCPUSet.Equals(tc.expectedCPUSet), "Expected CPUSet %s, but got %s for test case %s", tc.expectedCPUSet.String(), actualCPUSet.String(), tc.name)
 					} else {
-						require.Equal(t, 0, len(mockCdiMgr.devices), "Expected 0 CDI devices to be created")
+						require.Empty(t, mockCdiMgr.specs, "Expected 0 CDI specs to be created")
 					}
 				}
 			} else {
 				require.Len(t, preparedClaims, 0)
-				require.Len(t, mockCdiMgr.devices, 0)
+				require.Len(t, mockCdiMgr.specs, 0)
 			}
 		})
 	}
@@ -1553,7 +1811,19 @@ func lessPreparedDevice(a, b kubeletplugin.Device) bool {
 	if a.DeviceName != b.DeviceName {
 		return a.DeviceName < b.DeviceName
 	}
-	return strings.Join(a.Requests, "\x00") < strings.Join(b.Requests, "\x00")
+	aReqs := strings.Join(a.Requests, "\x00")
+	bReqs := strings.Join(b.Requests, "\x00")
+	if aReqs != bReqs {
+		return aReqs < bReqs
+	}
+	var aShare, bShare types.UID
+	if a.ShareID != nil {
+		aShare = *a.ShareID
+	}
+	if b.ShareID != nil {
+		bShare = *b.ShareID
+	}
+	return aShare < bShare
 }
 
 func TestPrepareResourceClaimsGroupedModeRejectsInvalidCPUCapacity(t *testing.T) {
@@ -1580,6 +1850,7 @@ func TestPrepareResourceClaimsGroupedModeRejectsInvalidCPUCapacity(t *testing.T)
 				SysFS:   testSysFS(mockCPUInfos_SingleSocket_4CPUS_HT),
 			}
 			conf := Config{
+				CheckpointDir:    t.TempDir(),
 				DriverName:       testDriverName,
 				NodeName:         testNodeName,
 				CPUDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
@@ -1611,7 +1882,7 @@ func TestPrepareResourceClaimsGroupedModeRejectsInvalidCPUCapacity(t *testing.T)
 			result := preparedClaims[claimUID]
 			require.ErrorContains(t, result.Err, tc.expectedError)
 			require.Empty(t, result.Devices)
-			require.Empty(t, mockCdiMgr.devices)
+			require.Empty(t, mockCdiMgr.specs)
 
 			_, allocated := driver.allocationState.GetResourceClaimAllocation(claimUID)
 			require.False(t, allocated)
@@ -1626,6 +1897,7 @@ func TestPrepareResourceClaimsGroupedModeIgnoresAllocationsFromOtherDrivers(t *t
 		SysFS:   testSysFS(mockCPUInfos_SingleSocket_4CPUS_HT),
 	}
 	conf := Config{
+		CheckpointDir:    t.TempDir(),
 		DriverName:       testDriverName,
 		NodeName:         testNodeName,
 		CPUDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
@@ -1653,7 +1925,7 @@ func TestPrepareResourceClaimsGroupedModeIgnoresAllocationsFromOtherDrivers(t *t
 	result := preparedClaims[claimUID]
 	require.NoError(t, result.Err)
 	require.Empty(t, result.Devices)
-	require.Empty(t, mockCdiMgr.devices)
+	require.Empty(t, mockCdiMgr.specs)
 
 	_, allocated := driver.allocationState.GetResourceClaimAllocation(claimUID)
 	require.False(t, allocated)
@@ -1662,31 +1934,73 @@ func TestPrepareResourceClaimsGroupedModeIgnoresAllocationsFromOtherDrivers(t *t
 
 func TestPrepareResourceClaimsRepeatedCalls(t *testing.T) {
 	claimUID := types.UID("claim-1")
-	cdiDeviceName := getCDIDeviceName(claimUID)
+
+	deviceResults := func(devices ...string) []resourceapi.DeviceRequestAllocationResult {
+		results := make([]resourceapi.DeviceRequestAllocationResult, len(devices))
+		for i, d := range devices {
+			results[i] = resourceapi.DeviceRequestAllocationResult{Driver: testDriverName, Pool: testNodeName, Device: d}
+		}
+		return results
+	}
 
 	testCases := []struct {
-		name           string
-		firstDevices   []string
-		secondDevices  []string
-		expectedCPUSet cpuset.CPUSet
-		expectedShared cpuset.CPUSet
-		expectError    bool
+		name            string
+		preReserved     map[string]cpuset.CPUSet
+		firstResults    []resourceapi.DeviceRequestAllocationResult
+		secondResults   []resourceapi.DeviceRequestAllocationResult
+		expectedCPUSet  cpuset.CPUSet
+		expectedShared  cpuset.CPUSet
+		expectedCDISpec map[string]string
+		expectError     bool
 	}{
 		{
 			name:           "individual mode - same devices repeated",
-			firstDevices:   []string{"cpudev000", "cpudev002"},
-			secondDevices:  []string{"cpudev000", "cpudev002"},
+			firstResults:   deviceResults("cpudev000", "cpudev002"),
+			secondResults:  deviceResults("cpudev000", "cpudev002"),
 			expectedCPUSet: cpuset.New(0, 1),
 			expectedShared: cpuset.New(2, 3),
-			expectError:    false,
+			expectedCDISpec: map[string]string{
+				"claim-claim-1": "DRA_CPUSET_claim-1=0-1",
+			},
+			expectError: false,
 		},
 		{
 			name:           "individual mode - different devices repeated",
-			firstDevices:   []string{"cpudev000", "cpudev002"},
-			secondDevices:  []string{"cpudev001", "cpudev003"},
+			firstResults:   deviceResults("cpudev000", "cpudev002"),
+			secondResults:  deviceResults("cpudev001", "cpudev003"),
 			expectedCPUSet: cpuset.New(0, 1),
 			expectedShared: cpuset.New(2, 3),
 			expectError:    true,
+		},
+		{
+			name: "individual mode - multi-request same split repeated",
+			firstResults: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudev000", Request: "req-a"},
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudev002", Request: "req-b"},
+			},
+			secondResults: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudev000", Request: "req-a"},
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudev002", Request: "req-b"},
+			},
+			expectedCPUSet: cpuset.New(0, 1),
+			expectedShared: cpuset.New(2, 3),
+			expectedCDISpec: map[string]string{
+				"claim-claim-1_req-a": "DRA_CPUSET_claim-1_req-a=0",
+				"claim-claim-1_req-b": "DRA_CPUSET_claim-1_req-b=1",
+			},
+		},
+		{
+			name:        "individual mode - legacy whole-claim reused on re-prepare",
+			preReserved: fullClaimRequest(cpuset.New(0, 1)),
+			secondResults: []resourceapi.DeviceRequestAllocationResult{
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudev000", Request: "req-a"},
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudev002", Request: "req-b"},
+			},
+			expectedCPUSet: cpuset.New(0, 1),
+			expectedShared: cpuset.New(2, 3),
+			expectedCDISpec: map[string]string{
+				"claim-claim-1": "DRA_CPUSET_claim-1=0-1",
+			},
 		},
 	}
 
@@ -1700,18 +2014,15 @@ func TestPrepareResourceClaimsRepeatedCalls(t *testing.T) {
 				SysFS: testSysFS(mockCPUInfos_DualSocket_4CPUsPerSocket_HT),
 			}
 			conf := Config{
-				DriverName: testDriverName,
-				NodeName:   testNodeName,
+				CheckpointDir: t.TempDir(),
+				DriverName:    testDriverName,
+				NodeName:      testNodeName,
 			}
 			driver, err := New(testr.New(t), prov, &conf)
 			require.NoError(t, err)
 			driver.cdiMgr = mockCdiMgr
 
-			makeClaim := func(devices []string) []*resourceapi.ResourceClaim {
-				results := make([]resourceapi.DeviceRequestAllocationResult, len(devices))
-				for i, d := range devices {
-					results[i] = resourceapi.DeviceRequestAllocationResult{Driver: testDriverName, Pool: testNodeName, Device: d}
-				}
+			makeClaim := func(results []resourceapi.DeviceRequestAllocationResult) []*resourceapi.ResourceClaim {
 				return []*resourceapi.ResourceClaim{
 					{
 						ObjectMeta: metav1.ObjectMeta{UID: claimUID},
@@ -1726,10 +2037,17 @@ func TestPrepareResourceClaimsRepeatedCalls(t *testing.T) {
 
 			// This fixture exercises preparation after initial runtime recovery.
 			driver.hasSynchronized = true
-			_, err = driver.PrepareResourceClaims(context.Background(), makeClaim(tc.firstDevices))
-			require.NoError(t, err)
+			if tc.preReserved != nil {
+				require.NoError(t, driver.allocationState.Reserve(testr.New(t), noop, store.ClaimIdentifier{UID: claimUID}, tc.preReserved, false))
+			} else {
+				firstResults, err := driver.PrepareResourceClaims(context.Background(), makeClaim(tc.firstResults))
+				require.NoError(t, err)
+				firstClaimResult, ok := firstResults[claimUID]
+				require.True(t, ok)
+				require.NoError(t, firstClaimResult.Err)
+			}
 
-			prepareResults, err := driver.PrepareResourceClaims(context.Background(), makeClaim(tc.secondDevices))
+			prepareResults, err := driver.PrepareResourceClaims(context.Background(), makeClaim(tc.secondResults))
 			require.NoError(t, err)
 
 			claimResult, ok := prepareResults[claimUID]
@@ -1744,13 +2062,7 @@ func TestPrepareResourceClaimsRepeatedCalls(t *testing.T) {
 				require.True(t, ok)
 				require.True(t, tc.expectedCPUSet.Equals(gotCPUs), "claim cpus: got %s, want %s", gotCPUs, tc.expectedCPUSet)
 				require.True(t, tc.expectedShared.Equals(driver.allocationState.GetSharedCPUs()), "shared cpus: got %s, want %s", driver.allocationState.GetSharedCPUs(), tc.expectedShared)
-
-				envVar := mockCdiMgr.devices[cdiDeviceName]
-				parts := strings.SplitN(envVar, "=", 2)
-				require.Len(t, parts, 2)
-				actualCPUSet, err := cpuset.Parse(parts[1])
-				require.NoError(t, err)
-				require.True(t, tc.expectedCPUSet.Equals(actualCPUSet), "cdi env cpus: got %s, want %s", actualCPUSet, tc.expectedCPUSet)
+				require.Equal(t, tc.expectedCDISpec, mockCdiMgr.specs[getCDISpecKey(claimUID)])
 			}
 		})
 	}
@@ -1759,7 +2071,6 @@ func TestPrepareResourceClaimsRepeatedCalls(t *testing.T) {
 func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 	logger := testr.New(t)
 	claimUID := types.UID("claim-1")
-	cdiDeviceName := getCDIDeviceName(claimUID)
 
 	// tests should not access private data. Using fake/mocks, passing them to the driver
 	// and asserting on the fake/mock state accessed directly from test code (not through
@@ -1769,7 +2080,7 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 		cdiMgr := newMockCdiMgr()
 		mockProvider := &cpuinfo.MockCPUInfoProvider{CPUInfos: mockCPUInfos_DualSocket_4CPUsPerSocket_HT}
 		topo, _ := mockProvider.GetCPUTopology(logger)
-		cpuStore := store.NewAllocationState(topo, cpuset.New())
+		cpuStore := store.NewAllocationState(topo, store.AllocationStateConfig{NodeName: testNodeName})
 		return &CPUDriver{
 			driverName:       testDriverName,
 			cpuDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
@@ -1784,7 +2095,8 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 				},
 			},
 			allocationState: cpuStore,
-			cpuAllocator:    cpuallocator.NewCPUManager(testDriverName, topo),
+			checkpointMgr:   noop,
+			cpuAllocator:    cpuallocator.NewCPUManager(testDriverName, cpuinfo.DisambiguateTopology(logger, topo)),
 			cdiMgr:          cdiMgr,
 			podState:        store.NewPodState(),
 			metrics:         cpumetrics.Noop(),
@@ -1794,7 +2106,7 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 		cdiMgr := newMockCdiMgr()
 		mockProvider := &cpuinfo.MockCPUInfoProvider{CPUInfos: mockCPUInfos_DualSocket_4CPUsPerSocket_HT}
 		topo, _ := mockProvider.GetCPUTopology(logger)
-		cpuStore := store.NewAllocationState(topo, cpuset.New())
+		cpuStore := store.NewAllocationState(topo, store.AllocationStateConfig{NodeName: testNodeName})
 		return &CPUDriver{
 			driverName:       testDriverName,
 			cpuDeviceMode:    devattr.CPU_DEVICE_MODE_GROUPED,
@@ -1809,7 +2121,8 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 				},
 			},
 			allocationState: cpuStore,
-			cpuAllocator:    cpuallocator.NewCPUManager(testDriverName, topo),
+			checkpointMgr:   noop,
+			cpuAllocator:    cpuallocator.NewCPUManager(testDriverName, cpuinfo.DisambiguateTopology(logger, topo)),
 			cdiMgr:          cdiMgr,
 			podState:        store.NewPodState(),
 			metrics:         cpumetrics.Noop(),
@@ -1856,6 +2169,20 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 			expectedCPUSet: cpuset.New(0, 4),
 			expectedShared: cpuset.New(1, 2, 3, 5, 6, 7),
 		},
+		{
+			name:       "multi-request claim repeated",
+			makeDriver: makeSocketDriver,
+			firstClaim: testClaimWithResults(claimUID, []resourceapi.DeviceRequestAllocationResult{
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudevsocket0", Request: "req-0", ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)}},
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudevsocket0", Request: "req-1", ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)}},
+			}),
+			secondClaim: testClaimWithResults(claimUID, []resourceapi.DeviceRequestAllocationResult{
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudevsocket0", Request: "req-0", ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)}},
+				{Driver: testDriverName, Pool: testNodeName, Device: "cpudevsocket0", Request: "req-1", ConsumedCapacity: map[resourceapi.QualifiedName]resource.Quantity{devattr.CPUResourceQualifiedName: *resource.NewQuantity(1, resource.DecimalSI)}},
+			}),
+			expectedCPUSet: cpuset.New(0, 4),
+			expectedShared: cpuset.New(1, 2, 3, 5, 6, 7),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1871,6 +2198,8 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 			require.True(t, ok)
 			require.True(t, tc.expectedCPUSet.Equals(gotCPUsAfterFirst), "claim cpus after first prepare: got %s, want %s", gotCPUsAfterFirst, tc.expectedCPUSet)
 			require.True(t, tc.expectedShared.Equals(cpuStore.GetSharedCPUs()), "shared cpus after first prepare: got %s, want %s", cpuStore.GetSharedCPUs(), tc.expectedShared)
+			gotRequestsAfterFirst, ok := cpuStore.GetResourceClaimRequests(claimUID)
+			require.True(t, ok)
 
 			prepareResults, err := driver.PrepareResourceClaims(context.Background(), []*resourceapi.ResourceClaim{tc.secondClaim})
 			require.NoError(t, err)
@@ -1881,12 +2210,15 @@ func TestPrepareGroupedResourceClaimsRepeatedCalls(t *testing.T) {
 			require.True(t, gotCPUsAfterFirst.Equals(gotCPUs), "claim cpus must be unchanged after second prepare: got %s, want %s", gotCPUs, gotCPUsAfterFirst)
 			require.True(t, tc.expectedShared.Equals(cpuStore.GetSharedCPUs()), "shared cpus must be unchanged after second prepare: got %s, want %s", cpuStore.GetSharedCPUs(), tc.expectedShared)
 
-			envVar := cdiMgr.devices[cdiDeviceName]
-			parts := strings.SplitN(envVar, "=", 2)
-			require.Len(t, parts, 2)
-			actualCPUSet, err := cpuset.Parse(parts[1])
-			require.NoError(t, err)
-			require.True(t, tc.expectedCPUSet.Equals(actualCPUSet), "cdi env cpus: got %s, want %s", actualCPUSet, tc.expectedCPUSet)
+			gotRequests, ok := cpuStore.GetResourceClaimRequests(claimUID)
+			require.True(t, ok)
+			require.Equal(t, gotRequestsAfterFirst, gotRequests)
+
+			specDevices := cdiMgr.specs[getCDISpecKey(claimUID)]
+			require.Len(t, specDevices, len(gotRequests))
+			for req, reqCPUs := range gotRequests {
+				require.Equal(t, fmt.Sprintf("%s_%s_%s=%s", cdiEnvVarPrefix, claimUID, req, reqCPUs), specDevices[getCDIDeviceName(store.ClaimRequest{ClaimUID: claimUID, Request: req})])
+			}
 		})
 	}
 }
@@ -1929,8 +2261,9 @@ func TestUnprepareResourceClaims(t *testing.T) {
 				SysFS: testSysFS(mockCPUInfos_SingleSocket_4CPUS_HT),
 			}
 			conf := Config{
-				DriverName: testDriverName,
-				NodeName:   testNodeName,
+				CheckpointDir: t.TempDir(),
+				DriverName:    testDriverName,
+				NodeName:      testNodeName,
 			}
 			cp, err := New(testr.New(t), prov, &conf)
 			require.NoError(t, err)
@@ -1958,7 +2291,6 @@ func TestUnprepareResourceClaims(t *testing.T) {
 func TestUnprepareResourceClaimsKeepsAllocationWhenCDIRemoveFails(t *testing.T) {
 	logger := testr.New(t)
 	claimUID := types.UID("claim-cdi-remove-fails")
-	cdiDeviceName := getCDIDeviceName(claimUID)
 	allocatedCPUs := cpuset.New(0, 2)
 
 	cp, mockCdiMgr := newDriverWithAllocatedClaim(t, logger, claimUID, allocatedCPUs)
@@ -1972,14 +2304,13 @@ func TestUnprepareResourceClaimsKeepsAllocationWhenCDIRemoveFails(t *testing.T) 
 	require.True(t, ok)
 	require.True(t, allocatedCPUs.Equals(gotCPUs), "claim cpus: got %s, want %s", gotCPUs, allocatedCPUs)
 	require.True(t, cpuset.New(1, 3).Equals(cp.allocationState.GetSharedCPUs()), "shared cpus: got %s", cp.allocationState.GetSharedCPUs())
-	require.True(t, cp.allocationState.IsOwner(claimUID, "pod", "container"))
-	require.Contains(t, mockCdiMgr.devices, cdiDeviceName)
+	require.True(t, cp.allocationState.IsOwner("pod", "container", store.ClaimRequest{ClaimUID: claimUID}))
+	require.Contains(t, mockCdiMgr.specs, getCDISpecKey(claimUID))
 }
 
 func TestUnprepareResourceClaimsRemovesAllocationAfterCDIRemoveSucceeds(t *testing.T) {
 	logger := testr.New(t)
 	claimUID := types.UID("claim-cdi-remove-succeeds")
-	cdiDeviceName := getCDIDeviceName(claimUID)
 	allocatedCPUs := cpuset.New(0, 2)
 
 	cp, mockCdiMgr := newDriverWithAllocatedClaim(t, logger, claimUID, allocatedCPUs)
@@ -1991,26 +2322,26 @@ func TestUnprepareResourceClaimsRemovesAllocationAfterCDIRemoveSucceeds(t *testi
 	_, ok := cp.allocationState.GetResourceClaimAllocation(claimUID)
 	require.False(t, ok)
 	require.True(t, cpuset.New(0, 1, 2, 3).Equals(cp.allocationState.GetSharedCPUs()), "shared cpus: got %s", cp.allocationState.GetSharedCPUs())
-	require.False(t, cp.allocationState.IsOwner(claimUID, "pod", "container"))
-	require.NotContains(t, mockCdiMgr.devices, cdiDeviceName)
+	require.False(t, cp.allocationState.IsOwner("pod", "container", store.ClaimRequest{ClaimUID: claimUID}))
+	require.NotContains(t, mockCdiMgr.specs, getCDISpecKey(claimUID))
 }
 
 func newDriverWithAllocatedClaim(t *testing.T, logger logr.Logger, claimUID types.UID, allocatedCPUs cpuset.CPUSet) (*CPUDriver, *mockCdiMgr) {
 	t.Helper()
 
-	mockCdiMgr := newMockCdiMgr()
-	mockCdiMgr.devices[getCDIDeviceName(claimUID)] = fmt.Sprintf("%s_%s=%s", cdiEnvVarPrefix, claimUID, allocatedCPUs.String())
+	mockCdiMgr := newMockCdiMgrWithAllocations(map[types.UID]cpuset.CPUSet{claimUID: allocatedCPUs})
 	mockProvider := &cpuinfo.MockCPUInfoProvider{CPUInfos: mockCPUInfos_SingleSocket_4CPUS_HT}
 	topo, err := mockProvider.GetCPUTopology(logger)
 	require.NoError(t, err)
-	allocationState := store.NewAllocationState(topo, cpuset.New())
-	require.NoError(t, allocationState.Reserve(logger, claimUID, map[string]cpuset.CPUSet{"": allocatedCPUs}, false))
-	_, err = allocationState.Bind(logger, "pod", "container", map[types.UID]cpuset.CPUSet{claimUID: allocatedCPUs})
+	allocationState := store.NewAllocationState(topo, store.AllocationStateConfig{NodeName: testNodeName})
+	require.NoError(t, allocationState.Reserve(logger, noop, store.ClaimIdentifier{UID: claimUID}, fullClaimRequest(allocatedCPUs), false))
+	_, err = allocationState.Bind(logger, noop, "pod", "container", map[store.ClaimRequest]cpuset.CPUSet{{ClaimUID: claimUID}: allocatedCPUs})
 	require.NoError(t, err)
 
 	return &CPUDriver{
 		cdiMgr:          mockCdiMgr,
 		allocationState: allocationState,
+		checkpointMgr:   noop,
 		podState:        store.NewPodState(),
 		metrics:         cpumetrics.Noop(),
 	}, mockCdiMgr
@@ -2470,9 +2801,9 @@ func TestOpaqueConfigAllocation(t *testing.T) {
 					assert.True(t, found, "Allocation not stored for claim %s", claim.UID)
 					assert.Equal(t, expectedSet, alloc)
 
-					cdiDeviceName := fmt.Sprintf("claim-%s", claim.UID)
-					expectedEnvVar := fmt.Sprintf("DRA_CPUSET_%s=%s", claim.UID, expectedSet.String())
-					assert.Equal(t, expectedEnvVar, mockCdi.devices[cdiDeviceName])
+					req := resourceclaim.BaseRequestRef(claim.Status.Allocation.Devices.Results[0].Request)
+					spec := mockCdi.specs[getCDISpecKey(claim.UID)]
+					assert.Equal(t, fmt.Sprintf("%s_%s_%s=%s", cdiEnvVarPrefix, claim.UID, req, expectedSet), spec[getCDIDeviceName(store.ClaimRequest{ClaimUID: claim.UID, Request: req})])
 				}
 			}
 		})
@@ -2485,6 +2816,7 @@ func createCPUDriverExternalAllocForTest(t *testing.T, groupBy string, cpuInfos 
 	driver := &CPUDriver{}
 	driver.metrics = cpumetrics.Noop()
 	driver.cdiMgr = cdiMgr
+	driver.checkpointMgr = noop
 	driver.driverName = testDriverName
 	driver.cpuDeviceMode = devattr.CPU_DEVICE_MODE_GROUPED
 	driver.cpuDeviceGroupBy = groupBy
@@ -2493,11 +2825,14 @@ func createCPUDriverExternalAllocForTest(t *testing.T, groupBy string, cpuInfos 
 	mockProvider := &cpuinfo.MockCPUInfoProvider{CPUInfos: cpuInfos}
 	driver.topology.CPUTopology, _ = mockProvider.GetCPUTopology(logger)
 	driver.topology.ReservedCPUs = reservedCPUs
-	driver.allocationState = store.NewAllocationState(driver.topology.CPUTopology, reservedCPUs)
+	driver.allocationState = store.NewAllocationState(driver.topology.CPUTopology, store.AllocationStateConfig{
+		NodeName:     testNodeName,
+		ReservedCPUs: reservedCPUs,
+	})
 	driver.podState = store.NewPodState()
-	driver.cpuAllocator = cpuallocator.NewExternal(testDriverName, driver.topology.ManagedCPUs(), reservedCPUs)
+	driver.cpuAllocator = cpuallocator.NewExternal(testDriverName, driver.topology.ManagedCPUs(), reservedCPUs, cpuset.New())
 	for claimUID, cpus := range initialAllocations {
-		require.NoError(t, driver.allocationState.Reserve(logger, claimUID, map[string]cpuset.CPUSet{"": cpus}, false))
+		require.NoError(t, driver.allocationState.Reserve(logger, noop, store.ClaimIdentifier{UID: claimUID}, fullClaimRequest(cpus), false))
 	}
 
 	topo, err := mockProvider.GetCPUTopology(logger)

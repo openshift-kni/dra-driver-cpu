@@ -3,7 +3,7 @@
 ## Currently Supported
 
 - **Exclusive CPU Allocation**: Pods that request CPUs via a ResourceClaim are allocated exclusive CPUs based on the chosen mode and topology.
-- **Shared CPU Pool Management**: All other containers without a ResourceClaim are confined to a shared pool of CPUs that are not reserved.
+- **Shared CPU Pool Management**: All other containers without a ResourceClaim are confined to a shared pool of CPUs that are not reserved. The `sharedOnlyCPUs` config option keeps CPUs in that pool that no claim can take.
 - **Topology Awareness**: The driver discovers detailed CPU topology including sockets, NUMA nodes, cores, SMT siblings, L3 cache (UncoreCache), and core types (Performance/Efficiency).
 - **Advanced CPU Allocation Strategies**: When in `"grouped"` mode, the driver utilizes allocation logic adapted from the Kubelet's CPU Manager, including:
   - NUMA aware best-fit allocation.
@@ -14,30 +14,21 @@
   **deprecated**; see [Migrating from individual mode](opaque-cpuset-overrides.md#migrate-from-individual-mode).
 - **Device Health Reporting**: The driver reports per-device health to the kubelet via the DRA `WatchHealthStatus` gRPC API, reflected in `pod.status.containerStatuses[].allocatedResourcesStatus`. Devices are reported `Healthy` and go `Unknown` if the driver stops sending updates. `Unhealthy` is reserved for future use. See [Device Health Reporting](workload-requirements.md#device-health-reporting).
 
+## Sharing resource claims
+
+For any `ResourceClaim` that includes `dra.cpu` resources:
+
+- **One pod per claim:** Two pods cannot use the same `ResourceClaim`, even on different requests. When `publishNodeAllocatableResourceMapping` is enabled, `kube-scheduler` rejects cross-pod sharing with `node allocatable resource claim ... has a mapped device and cannot be shared across pods`; otherwise the conflicting container fails with `CreateContainerError`.
+- **Within a pod (`publishNodeAllocatableResourceMapping: true`):** Multiple containers in the same pod can share the same `ResourceClaim` or request (including init containers and sidecars), and all sharing containers are pinned to those CPUs. [KEP-5517 (Node Allocatable Resources)](https://github.com/kubernetes/enhancements/issues/5517) handles scheduler and kubelet accounting for the shared claim.
+- **Within a pod (`publishNodeAllocatableResourceMapping: false`, default):** Each container can map to a different request of the same claim, but no two containers can map to the same request (omitting `request` maps to all requests in the claim). A conflicting container fails with `CreateContainerError`, because without KEP-5517 classic resource accounting does not integrate with DRA-managed CPUs.
+
+If `publishNodeAllocatableResourceMapping` is later disabled (`true` to `false`), containers that were already bound to a shared claim or request keep running and can restart cleanly, while new containers in the same pod trying to join a held request are rejected with `CreateContainerError`.
+
 ## Not Supported
 
 - Admin Access is not supported. A ResourceClaim allocated with `adminAccess: true` for a CPU device will fail claim preparation.
 - This driver currently only manages CPU resources. Memory allocation and management are not supported.
 - While the driver is topology-aware, the grouped mode currently abstracts some of the fine-grained details within the group. Future enhancements may explore combining [consumable capacity](https://github.com/kubernetes/enhancements/blob/master/keps/sig-scheduling/5075-dra-consumable-capacity/README.md) with [partitionable devices](https://github.com/kubernetes/enhancements/blob/master/keps/sig-scheduling/4815-dra-partitionable-devices/README.md) for more hierarchical control.
-
-### Sharing resource claims
-
-This driver strictly enforces a 1-to-1 mapping between Claims and Containers.
-It does not support sharing a single ResourceClaim among multiple containers or multiple pods,
-if that claims includes a resource (`dra.cpu`) managed by this driver.
-Attempting to share a claim among containers or pods will make all but the first pod consuming
-the claim to fail to start with the error `CreateContainerError` and remain in `Pending` state.
-When the driver runs with `publishNodeAllocatableResourceMapping`, sharing across pods is
-rejected earlier by `kube-scheduler`: the second pod stays unschedulable with the message
-`node allocatable resource claim ... has a mapped device and cannot be shared across pods`.
-
-The rationale to disallow sharing is that sharing claim confuses resource accounting, which
-is currently fragile because the lack of integration between the classic resource accounting
-and DRA-managed core resources.
-
-This gap is meant to be addressed by [KEP-5517 (Node Allocatable Resources)](https://github.com/kubernetes/enhancements/issues/5517).
-However, until that KEP progresses and gets traction, the safest approach for this driver is to
-prevent any resource claim sharing.
 
 ## Matching CPU Manager Options
 
@@ -52,7 +43,7 @@ Reference: [kubernetes 1.35.0](https://github.com/kubernetes/kubernetes/blob/v1.
 | DistributeCPUsAcrossNUMA  | beta     | active                     | see issue: https://github.com/kubernetes-sigs/dra-driver-cpu/issues/46 | see below for details |
 | PreferAlignByUnCoreCache  | beta     | active                     | builtin; enabled by default                                            |                       |
 | FullPCPUsOnly             | GA       | N/A                        | see issue: https://github.com/kubernetes-sigs/dra-driver-cpu/issues/45 |                       |
-| StrictCPUReservation      | GA       | N/A                        | builtin; enabled by default                                            |                       |
+| StrictCPUReservation      | GA       | N/A                        | builtin; enabled by default                                            | see `sharedOnlyCPUs`  |
 
 ### Distributing CPUs across NUMA nodes
 

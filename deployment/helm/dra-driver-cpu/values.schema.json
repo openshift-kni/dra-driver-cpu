@@ -252,6 +252,9 @@
             "v1alpha1"
           ]
         },
+        "checkpointDir": {
+          "type": "string"
+        },
         "cpuDeviceMode": {
           "type": "string",
           "enum": [
@@ -283,6 +286,9 @@
           "type": "boolean"
         },
         "reservedCPUs": {
+          "type": "string"
+        },
+        "sharedOnlyCPUs": {
           "type": "string"
         },
         "sysfsOverlay": {

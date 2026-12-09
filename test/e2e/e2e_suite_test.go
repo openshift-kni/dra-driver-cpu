@@ -29,10 +29,11 @@ import (
 
 	"github.com/kubernetes-sigs/dra-driver-cpu/api/allocation/v1alpha1"
 	"github.com/kubernetes-sigs/dra-driver-cpu/internal/runtimecompat"
+	podmatchers "github.com/kubernetes-sigs/dra-driver-cpu/test/matchers/pod"
 	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/discovery"
 	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/fixture"
-	podmatchers "github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/matchers/pod"
 	e2epod "github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/pod"
+	"github.com/kubernetes-sigs/dra-driver-cpu/test/pkg/portforward"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
@@ -42,6 +43,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/cpuset"
 	"sigs.k8s.io/yaml"
@@ -71,6 +73,16 @@ func getEnvDaemonSetNamespace() string {
 		return val
 	}
 	return defaultDaemonSetNamespace
+}
+
+func withDriverMetrics(ctx context.Context, kubeClient kubernetes.Interface, config *rest.Config, nodeName string, body func(metricsURL string)) {
+	ginkgo.GinkgoHelper()
+	pod, err := e2epod.GetDRACPUPod(ctx, kubeClient, nodeName, daemonSetNamespace)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "find driver pod on node %q", nodeName)
+	err = portforward.WithHTTP(ctx, kubeClient, config, pod, driverHTTPPort, ginkgo.GinkgoWriter, func(baseURL string) {
+		body(baseURL + metricsPath)
+	})
+	gomega.Expect(err).NotTo(gomega.HaveOccurred())
 }
 
 func listDriverPods(ctx context.Context, client kubernetes.Interface) ([]v1.Pod, error) {
@@ -193,9 +205,14 @@ func unmarshalLatestReport(data string, v any) error {
 
 func getTesterPodCPUAllocation(cs kubernetes.Interface, ctx context.Context, pod *v1.Pod) CPUAllocation {
 	ginkgo.GinkgoHelper()
+	return getTesterContainerCPUAllocation(cs, ctx, pod, pod.Spec.Containers[0].Name)
+}
 
-	data, err := e2epod.GetLogs(ctx, cs, pod)
-	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot get logs for %s/%s/%s", pod.Namespace, pod.Name, pod.Spec.Containers[0].Name)
+func getTesterContainerCPUAllocation(cs kubernetes.Interface, ctx context.Context, pod *v1.Pod, containerName string) CPUAllocation {
+	ginkgo.GinkgoHelper()
+
+	data, err := e2epod.GetLogsForContainer(ctx, cs, pod.Namespace, pod.Name, containerName)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred(), "cannot get logs for %s/%s/%s", pod.Namespace, pod.Name, containerName)
 
 	testerInfo := discovery.DRACPUTester{}
 	gomega.Expect(unmarshalLatestReport(data, &testerInfo)).To(gomega.Succeed(), "cannot unmarshal tester report from logs")
@@ -214,6 +231,7 @@ func getTesterPodCPUAllocation(cs kubernetes.Interface, ctx context.Context, pod
 
 func observeAssignedCPUs(ctx context.Context, fxt *fixture.Fixture, pod *v1.Pod) func() cpuset.CPUSet {
 	return func() cpuset.CPUSet {
+		ginkgo.GinkgoHelper()
 		alloc := getTesterPodCPUAllocation(fxt.K8SClientset, ctx, pod)
 		fxt.Log.Info("checking shared allocation", "pod", e2epod.Identify(pod), "cpuAllocated", alloc.CPUAssigned.String(), "cpuAffinity", alloc.CPUAffinity.String())
 		return alloc.CPUAssigned
@@ -322,7 +340,8 @@ func makeTesterPodBestEffort(ns, image string) *v1.Pod {
 }
 
 func mustCreateBestEffortPod(ctx context.Context, fxt *fixture.Fixture, nodeName, dracpuTesterImage string) *v1.Pod {
-	fixture.By("creating a best-effort reference pod")
+	ginkgo.GinkgoHelper()
+	stepf("creating a best-effort reference pod")
 	pod := makeTesterPodBestEffort(fxt.Namespace.Name, dracpuTesterImage)
 	pod = e2epod.PinToNode(pod, nodeName)
 	pod, err := e2epod.CreateSync(ctx, fxt.K8SClientset, pod)
@@ -345,8 +364,15 @@ type driverConfigValues struct {
 	GroupBy                               string `json:"groupBy,omitempty"`
 	Allocator                             string `json:"allocator,omitempty"`
 	ReservedCPUs                          string `json:"reservedCPUs,omitempty"`
+	SharedOnlyCPUs                        string `json:"sharedOnlyCPUs,omitempty"`
 	PublishNodeAllocatableResourceMapping bool   `json:"publishNodeAllocatableResourceMapping,omitempty"`
 	ForceImmediateSharedCPUReclaim        *bool  `json:"forceImmediateSharedCPUReclaim,omitempty"`
+}
+
+// expectedSharedPool returns the cpuset of shared containers while exclusive
+// claims hold allocatedCPUs.
+func expectedSharedPool(sharedOnlyCPUs, availableCPUs, allocatedCPUs cpuset.CPUSet) cpuset.CPUSet {
+	return availableCPUs.Difference(allocatedCPUs).Union(sharedOnlyCPUs)
 }
 
 // getDriverConfigValues reads the ConfigMap if the daemonset uses --config=, else falls back to
@@ -407,17 +433,64 @@ func makeTesterPodWithNamedClaim(ns, image, nodeName string, nodeAllocatableMapp
 	return e2epod.PinToNode(pod, nodeName)
 }
 
-func makeResourceClaimSpec(cpus int, isConsumable bool) resourcev1.ResourceClaimSpec {
-	if !isConsumable {
-		return resourcev1.ResourceClaimSpec{
-			Devices: resourcev1.DeviceClaim{
-				Requests: []resourcev1.DeviceRequest{
-					{
-						Name: "request-cpus",
-						Exactly: &resourcev1.ExactDeviceRequest{
-							DeviceClassName: driverName,
-							Count:           int64(cpus),
-						},
+func makeTesterPodWithRequestsInContainer(ns, image, nodeName string, nodeAllocatableMapping bool, claimName string, requestNames ...string) *v1.Pod {
+	ginkgo.GinkgoHelper()
+	containers := make([]v1.Container, len(requestNames))
+	for i, reqName := range requestNames {
+		requests, limits := claimContainerResources(1, nodeAllocatableMapping)
+		containers[i] = v1.Container{
+			Name:    fmt.Sprintf("tester-container-%d", i),
+			Image:   image,
+			Command: []string{"/dracputester"},
+			Resources: v1.ResourceRequirements{
+				Requests: requests,
+				Limits:   limits,
+				Claims:   []v1.ResourceClaim{{Name: "cpu-claim", Request: reqName}},
+			},
+		}
+	}
+	pod := &v1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			GenerateName: "tester-pod-per-request-",
+			Namespace:    ns,
+		},
+		Spec: v1.PodSpec{
+			Containers: containers,
+			ResourceClaims: []v1.PodResourceClaim{
+				{
+					Name:              "cpu-claim",
+					ResourceClaimName: &claimName,
+				},
+			},
+			RestartPolicy: v1.RestartPolicyAlways,
+		},
+	}
+	return e2epod.PinToNode(pod, nodeName)
+}
+
+func makeResourceClaimSpec(cpus int, isConsumable bool, requestNames ...string) resourcev1.ResourceClaimSpec {
+	if len(requestNames) == 0 {
+		requestNames = []string{"request-cpus"}
+	}
+	requests := make([]resourcev1.DeviceRequest, len(requestNames))
+	for i, name := range requestNames {
+		if !isConsumable {
+			requests[i] = resourcev1.DeviceRequest{
+				Name: name,
+				Exactly: &resourcev1.ExactDeviceRequest{
+					DeviceClassName: driverName,
+					Count:           int64(cpus),
+				},
+			}
+			continue
+		}
+		requests[i] = resourcev1.DeviceRequest{
+			Name: name,
+			Exactly: &resourcev1.ExactDeviceRequest{
+				DeviceClassName: driverName,
+				Capacity: &resourcev1.CapacityRequirements{
+					Requests: map[resourcev1.QualifiedName]resource.Quantity{
+						"dra.cpu/cpu": *resource.NewQuantity(int64(cpus), resource.DecimalSI),
 					},
 				},
 			},
@@ -425,19 +498,7 @@ func makeResourceClaimSpec(cpus int, isConsumable bool) resourcev1.ResourceClaim
 	}
 	return resourcev1.ResourceClaimSpec{
 		Devices: resourcev1.DeviceClaim{
-			Requests: []resourcev1.DeviceRequest{
-				{
-					Name: "request-cpus",
-					Exactly: &resourcev1.ExactDeviceRequest{
-						DeviceClassName: driverName,
-						Capacity: &resourcev1.CapacityRequirements{
-							Requests: map[resourcev1.QualifiedName]resource.Quantity{
-								"dra.cpu/cpu": *resource.NewQuantity(int64(cpus), resource.DecimalSI),
-							},
-						},
-					},
-				},
-			},
+			Requests: requests,
 		},
 	}
 }
@@ -514,4 +575,9 @@ func sharedCPUReclaimEnabled(configured *bool, node *v1.Node) bool {
 	name, version, _ := strings.Cut(node.Status.NodeInfo.ContainerRuntimeVersion, "://")
 	supported, _ := runtimecompat.SupportsUnsolicitedUpdate(name, version)
 	return supported
+}
+
+func stepf(format string, args ...any) {
+	ginkgo.GinkgoHelper()
+	ginkgo.By(fmt.Sprintf(format, args...))
 }

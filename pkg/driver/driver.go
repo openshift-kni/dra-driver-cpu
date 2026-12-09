@@ -31,6 +31,7 @@ import (
 	"github.com/containerd/nri/pkg/stub"
 	"github.com/go-logr/logr"
 	"github.com/kubernetes-sigs/dra-driver-cpu/internal/ctxlog"
+	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/checkpoint"
 	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/cpuallocator"
 	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/cpuinfo"
 	"github.com/kubernetes-sigs/dra-driver-cpu/pkg/device"
@@ -72,10 +73,10 @@ type KubeletPlugin interface {
 }
 
 type cdiManager interface {
-	AddDevice(logger logr.Logger, deviceName string, envVar string) error
+	AddDevice(logger logr.Logger, specKey string, deviceEnvs map[string]string) error
 	Refresh() error
-	GetDeviceEnv(deviceName string) ([]string, error)
-	RemoveDevice(logger logr.Logger, deviceName string) error
+	GetDeviceEnv(specKey string) ([]string, error)
+	RemoveDevice(logger logr.Logger, specKey string) error
 }
 
 // CPUInfoProvider is an interface for getting CPU information.
@@ -124,6 +125,9 @@ type CPUDriver struct {
 	// initialSync is closed when hasSynchronized first becomes true.
 	initialSync     chan struct{}
 	initialSyncWait time.Duration
+	// checkpointRestored is true when the allocation state was loaded from the
+	// checkpoint at startup, so the first Synchronize can trust it like a warm one.
+	checkpointRestored bool
 
 	driverName              string
 	nodeName                string
@@ -132,6 +136,7 @@ type CPUDriver struct {
 	nriPlugin               stub.Stub
 	podState                *store.PodState
 	allocationState         *store.AllocationState
+	checkpointMgr           checkpoint.Manager
 	cdiMgr                  cdiManager
 	topology                deviceTopology
 	cpuDeviceMode           string
@@ -204,6 +209,7 @@ type Config struct {
 	DriverName       string
 	NodeName         string
 	ReservedCPUs     cpuset.CPUSet
+	SharedOnlyCPUs   cpuset.CPUSet
 	CPUDeviceMode    string
 	CPUDeviceGroupBy string
 	Allocator        string
@@ -214,6 +220,8 @@ type Config struct {
 	// driverconfig.Resolve refuses an empty or relative value, and New takes it as
 	// given rather than checking it again.
 	KubeletRootDir string
+	// CheckpointDir (required) is the directory used by the allocation state checkpoint.
+	CheckpointDir string
 	// PublishNodeAllocatableResourceMapping publishes KEP-5517 nodeAllocatableResources mappings in
 	// ResourceSlice devices. Requires the DRANodeAllocatableResources feature gate to be enabled in the cluster.
 	PublishNodeAllocatableResourceMapping bool
@@ -249,7 +257,8 @@ func New(logger logr.Logger, providers Providers, config *Config) (*CPUDriver, e
 		kubeClient:      providers.K8SClient,
 		topology: deviceTopology{
 			Inventory: device.Inventory{
-				ReservedCPUs: config.ReservedCPUs,
+				ReservedCPUs:   config.ReservedCPUs,
+				SharedOnlyCPUs: config.SharedOnlyCPUs,
 			},
 		},
 		cpuDeviceMode:           config.CPUDeviceMode,
@@ -264,6 +273,15 @@ func New(logger logr.Logger, providers Providers, config *Config) (*CPUDriver, e
 	if force := config.ForceImmediateSharedCPUReclaim; force != nil && *force {
 		plugin.reconcile = &reconcileState{}
 	}
+
+	if config.CheckpointDir == "" {
+		return nil, fmt.Errorf("missing checkpoint directory")
+	}
+	manager, err := checkpoint.NewManager(logger, config.CheckpointDir)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create checkpoint manager: %w", err)
+	}
+	plugin.checkpointMgr = manager
 
 	topo, err := providers.EnsureCPUInfo().GetCPUTopology(logger)
 	if err != nil {
@@ -282,7 +300,33 @@ func New(logger logr.Logger, providers Providers, config *Config) (*CPUDriver, e
 		}
 	}
 
-	plugin.allocationState = store.NewAllocationState(plugin.topology.CPUTopology, config.ReservedCPUs)
+	if !config.SharedOnlyCPUs.IsEmpty() {
+		// Shared-only CPUs go into container cpusets as is, so they must be
+		// online in the kernel; the topology-validated set may omit valid CPUs.
+		onlineCPUs, err := cpuinfo.ReadOnlineCPUs(providers.EnsureSysFS())
+		if err != nil {
+			return nil, fmt.Errorf("failed to read online CPUs: %w", err)
+		}
+		if !config.SharedOnlyCPUs.IsSubsetOf(onlineCPUs) {
+			return nil, fmt.Errorf("sharedOnlyCPUs %q are not all online (online CPUs %q)", config.SharedOnlyCPUs.String(), onlineCPUs.String())
+		}
+		if overlap := config.SharedOnlyCPUs.Intersection(config.ReservedCPUs); !overlap.IsEmpty() {
+			logger.Info("sharedOnlyCPUs overlap reservedCPUs, containers without a claim will run on the overlapping CPUs", "cpus", overlap.String())
+		}
+	}
+	plugin.allocationState = store.NewAllocationState(topo, store.AllocationStateConfig{
+		NodeName:               config.NodeName,
+		ReservedCPUs:           config.ReservedCPUs,
+		SharedOnlyCPUs:         config.SharedOnlyCPUs,
+		IntraPodSharingAllowed: config.PublishNodeAllocatableResourceMapping,
+	})
+	// Fail closed: a checkpoint we cannot trust must not be replaced by guesses from the runtime env.
+	restored, err := plugin.allocationState.LoadState(logger, manager)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load allocation state checkpoint: %w", err)
+	}
+	plugin.checkpointRestored = restored
+	logger.Info("allocation state checkpoint", "restored", restored, "path", manager.CheckpointPath())
 	plugin.refreshAllocationMetrics()
 	plugin.podState = store.NewPodState()
 
@@ -290,10 +334,14 @@ func New(logger logr.Logger, providers Providers, config *Config) (*CPUDriver, e
 	logger.Info("creating CPU allocator", "method", config.Allocator)
 	switch config.Allocator {
 	case cpuallocator.ModeExternal:
-		plugin.cpuAllocator = cpuallocator.NewExternal(config.DriverName, managedCPUs, config.ReservedCPUs)
+		plugin.cpuAllocator = cpuallocator.NewExternal(config.DriverName, managedCPUs, config.ReservedCPUs, config.SharedOnlyCPUs)
 		exposeExtAttrs = true
 	default:
-		plugin.cpuAllocator = cpuallocator.NewCPUManager(config.DriverName, topo)
+		// TODO: we do publish coreID in individual mode. Therefore, this is a breaking change
+		// because it changes the IDs. We would need at least another attribute to publish the
+		// raw, hardware coreID. But all of this is moot because individual mode is slated to
+		// be removed once we reach consensus in https://github.com/kubernetes-sigs/dra-driver-cpu/issues/399
+		plugin.cpuAllocator = cpuallocator.NewCPUManager(config.DriverName, cpuinfo.DisambiguateTopology(logger, topo))
 	}
 
 	result, err := device.Build(device.BuildInput{

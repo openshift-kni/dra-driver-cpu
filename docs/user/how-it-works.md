@@ -47,15 +47,15 @@ The two components in detail:
 
 - **CDI (Container Device Interface)**: The driver uses CDI to communicate the allocated CPU set to the container runtime.
 
-  - A CDI JSON spec file is created or updated for the allocated claim.
-  - This spec instructs the runtime to inject an environment variable (e.g., `DRA_CPUSET_<claimUID>=<cpuset>`) into the container.
+  - A CDI JSON spec file is created or updated for the allocated claim, with one CDI device per request.
+  - Each CDI device injects an environment variable (`DRA_CPUSET_<claimUID>_<request>=<cpuset>`) into containers that reference that request.
   - The `DRA_CPUSET_*` environment variable prefix is reserved for the driver. Containers with malformed `DRA_CPUSET_*` values are rejected during creation.
   - The driver includes mechanisms for thread-safe and atomic updates to the CDI spec files.
 
 - **NRI Plugin**: This component integrates with the container runtime via the Node Resource Interface (NRI).
 
   - For containers with **guaranteed CPUs** (those with a DRA ResourceClaim), the plugin reads the environment variable injected via CDI and pins the container to its exclusive CPU set using the cgroup cpuset controller.
-  - For all other containers, it confines them to a **shared pool** of CPUs, which consists of all allocatable CPUs not exclusively assigned to any guaranteed container.
+  - For all other containers, it confines them to a **shared pool** of CPUs, which consists of all allocatable CPUs not exclusively assigned to any guaranteed container, plus the CPUs set in [`sharedOnlyCPUs`](configuration.md#driver-configuration).
   - It dynamically updates the shared pool cpuset for all shared containers whenever guaranteed allocations change (containers are created or removed).
   - When a claim is unprepared, its CPUs return to the shared pool at once, but running shared containers keep the narrower cpuset until their next container creation or driver restart. On runtimes known to support it, or when [`forceImmediateSharedCPUReclaim`](configuration.md#driver-configuration) is `true`, the driver widens them immediately through an unsolicited NRI update.
   - On restart, the NRI plugin can synchronize its state by inspecting existing containers and their environment variables to rebuild the current CPU allocations.
