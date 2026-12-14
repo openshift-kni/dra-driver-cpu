@@ -28,7 +28,7 @@ deploy-openshift: install-helm
 	NAMESPACE="$(OPENSHIFT_NAMESPACE)" \
 	NODE_GROUP="$(NODE_GROUP)" \
 	PATH="$$PATH:$(CURDIR)/bin" \
-	./scripts/openshift/deploy.sh
+	./scripts/openshift/deploy.sh $(OPENSHIFT_HELM_ARGS)
 
 .PHONY: install-helm
 install-helm:
@@ -45,7 +45,7 @@ uninstall-openshift:
 ci-openshift-e2e-setup:
 	CPU_DEVICE_MODE="$(DRACPU_E2E_CPU_DEVICE_MODE)" \
 	CPU_GROUP_BY="$(DRACPU_E2E_CPU_GROUP_BY)" \
-	$(MAKE) -f Makefile.kni deploy-openshift
+	$(MAKE) -f Makefile.kni deploy-openshift OPENSHIFT_HELM_ARGS="--set args.logLevel=4"
 	@if ! oc --kubeconfig "$(KUBECONFIG)" get namespace "$(OPENSHIFT_E2E_NAMESPACE)" >/dev/null 2>&1; then \
 		echo "Creating namespace $(OPENSHIFT_E2E_NAMESPACE)"; \
 		oc --kubeconfig "$(KUBECONFIG)" create namespace "$(OPENSHIFT_E2E_NAMESPACE)"; \
